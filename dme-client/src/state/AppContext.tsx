@@ -22,7 +22,7 @@ import type { KeyPackage, PrivateKeyPackage } from 'ts-mls';
 import { DmeSession } from '../atproto/session';
 import { DmePds } from '../atproto/pds';
 import { declareKeys, getRemoteEncryptionKey, getRemoteSigningKey, resolvePdsUrl } from '../atproto/did';
-import { resolveHandleCached } from '../atproto/profile-cache';
+import { readCachedPeerTitle, resolveHandleCached } from '../atproto/profile-cache';
 import { acceptInvite, processWelcome, prepareInviteQr } from '../handshake/handshake';
 import { decodeAndDecryptQr } from '../handshake/qr-decode';
 import { encodeQrPayload } from '../handshake/qr-encode';
@@ -36,6 +36,7 @@ import { MlsSession } from '../crypto/mls-session';
 import { deliverCommitViaGroupSpace } from './commit-delivery';
 import { WakeSender } from '../push/sender';
 import { PushRegistrationManager } from '../push/registration';
+import { savePushTitles } from '../push/notification-titles';
 import { selectPushTransport, type PushTransport } from '../push/transport';
 import { deriveWakeToken } from '../crypto/wake-token';
 import { clearBackupPassword, getBackupPassword, saveBackupPassword } from '../crypto/password-cache';
@@ -507,6 +508,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       // 本设备的注册（接收侧 token 漂移 → 收到消息无 push 通知）。
       // sync 有 2s debounce + token 集合比对，幂等无害。
       pushManagerRef.current?.sync();
+      // r8.9：epoch 推进 → token 变化 → 同步刷新 SW 的 token→标题 映射。
+      updatePushTitlesRef.current();
     });
     return () => { poller.setOnSessionAdvanced(null); };
   }, [poller]);
@@ -517,6 +520,41 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     setPushEnabledState(await manager.isEnabled());
     setPushStatusState(await manager.getStatus());
   }, []);
+
+  // r8.9：push 通知标题映射——SW 收到 wake（payload 带 k=匹配 token）时
+  // 查本地 token→会话标题（IndexedDB dme-push-titles，仅本机，不上传）。
+  // 全量重写：poller 会话快照逐一派生 live token，标题取 GroupInfo.groupName
+  // （群）或 profile 缓存只读 displayName/handle（1v1，绝不发网络请求）。
+  // 匹配不到（token 刚轮换映射未刷新 / 无缓存）由 SW 兜底「隐世」/「DME」。
+  const updatePushTitles = useCallback(async (): Promise<void> => {
+    const pollerNow = pollerRef.current;
+    const did = didRef.current;
+    if (!pollerNow || !did) return;
+    try {
+      const groupInfos = storage ? await storage.listGroupInfos() : [];
+      const infoMap = new Map(groupInfos.map((g) => [g.groupId, g.groupName] as const));
+      const map: Record<string, string> = {};
+      for (const [groupId, session] of pollerNow.getSessionsSnapshot()) {
+        try {
+          const token = await deriveWakeToken(session.getExporterSecret(), groupId, did);
+          const title = infoMap.get(groupId) ?? await readCachedPeerTitle(groupId);
+          if (title) map[token] = title;
+        } catch (err) {
+          console.warn('[dme:push] title map: deriveWakeToken failed for', groupId, err);
+        }
+      }
+      await savePushTitles(map);
+    } catch (err) {
+      console.warn('[dme:push] title map update failed:', err);
+    }
+  }, [storage]);
+  const updatePushTitlesRef = useRef(updatePushTitles);
+  useEffect(() => { updatePushTitlesRef.current = updatePushTitles; }, [updatePushTitles]);
+  // 标题变化（群改名 / profile 缓存被 UI 刷新 / 会话增删）大多伴随
+  // chatListVersion bump；会话推进路径由 setOnSessionAdvanced 里的 ref 调用覆盖。
+  useEffect(() => {
+    void updatePushTitles();
+  }, [chatListVersion, updatePushTitles]);
 
   // push 栈装配：storage+pds+session 就绪时建立并挂 wake/订阅变更转发；
   // session 变化（登出）仅清理 handler（disable 在 logout 流程内先行调用）。

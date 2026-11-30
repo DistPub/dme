@@ -279,6 +279,18 @@ export async function getRemoteSigningKeyCached(
   return base64urlToBytes(entry.sigKeyBase64);
 }
 
+/**
+ * Read a peer's display title from the profile cache ONLY (r8.9 push
+ * notification titles): displayName || handle, null if no fresh cache
+ * entry. Never hits the network — cache refreshes stay the UI's job
+ * (ChatListScreen resolveProfiles), notification titles just follow.
+ */
+export async function readCachedPeerTitle(did: string): Promise<string | null> {
+  const profile = await readProfileCache(did);
+  if (!profile) return null;
+  return profile.displayName || profile.handle || null;
+}
+
 async function fetchSingleProfile(
   agent: Agent,
   did: string,

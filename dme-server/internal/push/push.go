@@ -433,6 +433,12 @@ func (s *Service) Unregister(secret string) error {
 // Wake implements S8: dedupe tokens, resolve registrations, dedupe by
 // endpoint, enqueue async fan-out, return immediately. r8.6: senderSecret
 // (optional) excludes the sender's own registration from the fan-out.
+// r8.9: each wake payload echoes the token that matched the receiving
+// registration ({"t":"w","k":<token>}) so the client SW can look up the
+// conversation title locally (token→title map in IndexedDB, never uploaded).
+// The server already saw the plaintext token in the request, so echoing it
+// into the (end-to-end encrypted to the subscription keys) payload leaks
+// nothing new to anyone.
 func (s *Service) Wake(ctx context.Context, tokens []string, senderSecret string) (int, error) {
 	if !s.enabled {
 		return 0, ErrDisabled
@@ -475,7 +481,11 @@ func (s *Service) Wake(ctx context.Context, tokens []string, senderSecret string
 				continue
 			}
 			seenEndpoint[reg.Endpoint] = true
-			job := job{reg: reg, payload: []byte(`{"t":"w"}`), deadline: deadline, op: "wake"}
+			payload, pErr := json.Marshal(map[string]string{"t": "w", "k": tok})
+			if pErr != nil {
+				payload = []byte(`{"t":"w"}`)
+			}
+			job := job{reg: reg, payload: payload, deadline: deadline, op: "wake"}
 			select {
 			case s.queue <- job:
 				accepted++

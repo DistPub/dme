@@ -9,7 +9,43 @@
  * 吊销订阅。payload 不含任何消息内容，通知文案是本地通用文本。
  */
 
-const DME_PUSH_SW_VERSION = 2;
+const DME_PUSH_SW_VERSION = 3;
+
+// r8.9：wake payload 携带匹配到的 wake token（{"t":"w","k":<token>}），据此
+// 查本地 token→会话标题 映射（IndexedDB dme-push-titles/titles，页面侧
+// savePushTitles 全量重写）显示会话名；匹配不到兜底「隐世」（zh）/「DME」
+// （en）。映射只在本机，从不上传服务端（隐私不变量）。localStorage 在 SW
+// 上下文不可用，必须 IndexedDB；全程 try/catch 兜底（IDB 不可用 → null）。
+function dmeIdbGetTitle(token) {
+  return new Promise((resolve) => {
+    if (!token) {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = indexedDB.open('dme-push-titles', 1);
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const tx = db.transaction('titles', 'readonly');
+          const get = tx.objectStore('titles').get(token);
+          get.onsuccess = () => {
+            db.close();
+            const v = get.result;
+            resolve(typeof v === 'string' && v ? v : null);
+          };
+          get.onerror = () => { db.close(); resolve(null); };
+        } catch (err) {
+          try { db.close(); } catch (e) {}
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch (err) {
+      resolve(null);
+    }
+  });
+}
 
 // r8.5：verify nonce 落 IndexedDB（SW 与页面同源共享）——iOS PWA 冷启动慢，
 // verify push 可能先于页面就绪到达，postMessage 发给未挂监听器的 client 会
@@ -58,7 +94,6 @@ self.addEventListener('push', (event) => {
 
   const lang = (self.navigator && self.navigator.language) || 'en';
   const zh = /^zh/i.test(lang);
-  const title = 'DME';
   const isVerify = !!(data && data.t === 'v');
   const body = isVerify
     ? (zh ? '推送已开启' : 'Push enabled')
@@ -66,6 +101,13 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     (async () => {
+      // r8.9：标题优先取会话名（wake payload 的 k = 匹配到的 wake token，
+      // 查本地 token→标题 映射）；匹配不到（映射未就绪 / token 已轮换 /
+      // IDB 不可用 / verify）兜底「隐世」（zh）/「DME」（en）。
+      const matchedTitle = !isVerify && data && typeof data.k === 'string'
+        ? await dmeIdbGetTitle(data.k)
+        : null;
+      const title = matchedTitle || (zh ? '隐世' : 'DME');
       // 无条件显示通知（即使有打开的页面）。
       // r8.6：wake 通知 renotify: true——固定 tag 'dme-wake' + renotify:false
       // 时，第一条通知留在通知中心后，后续同 tag 通知会静默替换（不发声

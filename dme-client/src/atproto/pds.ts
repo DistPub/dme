@@ -200,12 +200,17 @@ export class DmePds {
   }
 
   /** 发送方唤醒：写完信封后按目标会话的 wakeToken 调用（202 异步扇出）。 */
-  async wake(tokens: string[], signal?: AbortSignal): Promise<void> {
+  /**
+   * 发送方唤醒（202 异步扇出）。r8.6：registrationSecret（可选）= 发送方
+   * 自排除——wake token 是群级共享值，不排除的话自己发消息自己也会被
+   * 唤醒弹「你有新消息」。secret 未注册/已删除时服务端忽略，正常扇出。
+   */
+  async wake(tokens: string[], registrationSecret?: string, signal?: AbortSignal): Promise<void> {
     if (tokens.length === 0) return;
     const response = await fetch(`${this.getBaseUrl()}/xrpc/dme.push.wake`, {
       method: 'POST',
       headers: this.pushHeaders(),
-      body: JSON.stringify({ tokens }),
+      body: JSON.stringify({ tokens, registrationSecret }),
       signal,
     });
     if (!response.ok) {

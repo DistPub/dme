@@ -522,7 +522,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   useEffect(() => {
     if (!storage || !pds || !session) return;
     if (!pushSenderRef.current) pushSenderRef.current = new WakeSender();
-    void pushSenderRef.current.init(storage);
+    // r8.6：wake 带本机注册 secret 供服务端自排除（惰性求值——manager 此时
+    // 可能尚未创建，wake 发生时 pushManagerRef 已就绪）。
+    void pushSenderRef.current.init(storage, async () => (await pushManagerRef.current?.getRegistrationSecret()) ?? null);
     if (!pushTransportRef.current) pushTransportRef.current = selectPushTransport();
     const transport = pushTransportRef.current;
     if (!pushManagerRef.current) {

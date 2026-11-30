@@ -85,6 +85,14 @@ export class PushRegistrationManager {
     return (await this.storage.getRaw(KEY_ENABLED)) === 'true';
   }
 
+  /**
+   * r8.6：本机注册 secret（供发送方 wake 自排除）。未注册/已禁用返回 null，
+   * 服务端忽略并正常扇出。
+   */
+  async getRegistrationSecret(): Promise<string | null> {
+    return (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
+  }
+
   async getStatus(): Promise<PushStatus> {
     const v = await this.storage.getRaw(KEY_STATUS);
     return v === 'active' ? 'active' : v === 'pending' ? 'pending' : null;

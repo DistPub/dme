@@ -240,6 +240,11 @@ type UnregisterRequest struct {
 // WakeRequest is the parsed body of POST /xrpc/dme.push.wake.
 type WakeRequest struct {
 	Tokens []string `json:"tokens"`
+	// RegistrationSecret（r8.6，可选）：发送方自排除。wake token 是群级共享值，
+	// 扇出会命中发送方自己的注册 → 自己发消息自己弹「你有新消息」。发送方带
+	// 上自己的 secret，服务端跳过该注册（其余设备照常唤醒）。secret 已有
+	// registry 映射，不新增任何关联面；无 secret 时行为不变（向后兼容）。
+	RegistrationSecret string `json:"registrationSecret,omitempty"`
 }
 
 // ErrNotFound is returned when a secret/nonce does not resolve.
@@ -411,8 +416,9 @@ func (s *Service) Unregister(secret string) error {
 }
 
 // Wake implements S8: dedupe tokens, resolve registrations, dedupe by
-// endpoint, enqueue async fan-out, return immediately.
-func (s *Service) Wake(ctx context.Context, tokens []string) (int, error) {
+// endpoint, enqueue async fan-out, return immediately. r8.6: senderSecret
+// (optional) excludes the sender's own registration from the fan-out.
+func (s *Service) Wake(ctx context.Context, tokens []string, senderSecret string) (int, error) {
 	if !s.enabled {
 		return 0, ErrDisabled
 	}
@@ -425,7 +431,16 @@ func (s *Service) Wake(ctx context.Context, tokens []string) (int, error) {
 	}
 	s.stopMu.Unlock()
 	accepted := 0
+	senderSkipped := 0
 	deadline := time.Now().Add(20 * time.Second)
+	// r8.6：发送方自排除——secret 解析出 regId，扇出时跳过。secret 未知
+	// （未注册/已删除）→ 忽略，正常扇出（不因排障信息失败影响唤醒）。
+	senderRegID := ""
+	if senderSecret != "" {
+		if reg, err := s.registry.FindBySecret(senderSecret); err == nil && reg != nil {
+			senderRegID = reg.RegID
+		}
+	}
 	for _, tok := range tokens {
 		if seenToken[tok] {
 			continue
@@ -440,6 +455,10 @@ func (s *Service) Wake(ctx context.Context, tokens []string) (int, error) {
 			if reg.Status != StatusActive || seenEndpoint[reg.Endpoint] {
 				continue
 			}
+			if senderRegID != "" && reg.RegID == senderRegID {
+				senderSkipped++
+				continue
+			}
 			seenEndpoint[reg.Endpoint] = true
 			job := job{reg: reg, payload: []byte(`{"t":"w"}`), deadline: deadline, op: "wake"}
 			select {
@@ -452,6 +471,9 @@ func (s *Service) Wake(ctx context.Context, tokens []string) (int, error) {
 				s.log.Warn("wake: queue full, dropping", "regId", shortID(reg.RegID))
 			}
 		}
+	}
+	if senderRegID != "" || accepted > 0 {
+		s.log.Info("wake fanned out", "op", "wake", "tokens", len(tokens), "accepted", accepted, "senderSkipped", senderSkipped)
 	}
 	return accepted, nil
 }

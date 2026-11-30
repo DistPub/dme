@@ -67,10 +67,15 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     (async () => {
       // 无条件显示通知（即使有打开的页面）。
+      // r8.6：wake 通知 renotify: true——固定 tag 'dme-wake' + renotify:false
+      // 时，第一条通知留在通知中心后，后续同 tag 通知会静默替换（不发声
+      // 不弹横幅），体感是「别人的消息没有 push」。renotify 让同 tag 替换
+      // 时重新提醒（每条新消息都该提醒）；同 tag 仍保留合并语义。
+      // verify 保持 renotify:false——重复验证通知静默替换即可，不必打扰。
       await self.registration.showNotification(title, {
         body,
         tag: isVerify ? 'dme-verify' : 'dme-wake',
-        renotify: false,
+        renotify: !isVerify,
       });
       // verify：先落 IDB 再转发页面（r8.5 nonce 不丢）
       if (isVerify && data && typeof data.n === 'string' && data.n) {

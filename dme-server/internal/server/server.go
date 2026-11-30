@@ -261,7 +261,7 @@ func (s *Server) handlePushWake(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, 32<<10, &req) {
 		return
 	}
-	accepted, err := s.push.Wake(r.Context(), req.Tokens)
+	accepted, err := s.push.Wake(r.Context(), req.Tokens, req.RegistrationSecret)
 	switch {
 	case err == nil:
 		s.writeJSON(w, http.StatusAccepted, map[string]int{"accepted": accepted})

@@ -23,15 +23,19 @@ const WAKE_HISTORY_KEY = 'push:wakeHistory';
 const WAKE_HISTORY_MAX = 2;
 
 type WakeStorage = { getRaw(key: string): Promise<string | null>; putRaw(key: string, value: string): Promise<void> };
+/** r8.6：发送方自排除——wake 时带上本机注册 secret，服务端跳过本机注册。 */
+type SecretGetter = () => Promise<string | null>;
 
 export class WakeSender {
   private history: Map<string, string[]> = new Map();
   private storage: WakeStorage | null = null;
+  private getRegistrationSecret: SecretGetter | null = null;
   private pendingTimers: Set<ReturnType<typeof setTimeout>> = new Set();
 
   /** 从本地存储恢复历史（AppContext 初始化时调用一次）。 */
-  async init(storage: WakeStorage | null): Promise<void> {
+  async init(storage: WakeStorage | null, getRegistrationSecret?: SecretGetter): Promise<void> {
     this.storage = storage;
+    this.getRegistrationSecret = getRegistrationSecret ?? null;
     if (!storage) return;
     try {
       const raw = await storage.getRaw(WAKE_HISTORY_KEY);
@@ -131,7 +135,10 @@ export class WakeSender {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), WAKE_TIMEOUT_MS);
       try {
-        await pds.wake(tokens, controller.signal);
+        // r8.6：带上本机注册 secret，服务端跳过本机注册（自己发消息不该
+        // 自己弹「你有新消息」；同账号其他设备不受影响，照常唤醒）。
+        const registrationSecret = (await this.getRegistrationSecret?.()) ?? undefined;
+        await pds.wake(tokens, registrationSecret, controller.signal);
       } finally {
         clearTimeout(timer);
       }

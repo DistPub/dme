@@ -46,6 +46,16 @@ export type IncomingWelcome = {
 export type OnMessageCallback = (msg: IncomingMessage) => Promise<void>;
 export type OnWelcomeCallback = (welcome: IncomingWelcome) => Promise<void>;
 /**
+ * 会话推进回调（commit 应用后）。携带 decrypt 前快照的 exporterSecret 与
+ * 成员数，供 push 历史滚动 / 减员判定使用（web-push 计划 C12）。
+ */
+export type OnSessionAdvancedCallback = (info: {
+  groupId: string;
+  prevExporterSecret: Uint8Array;
+  membersBefore: number;
+  membersAfter: number;
+}) => void;
+/**
  * Rescue message callback.
  *
  * @returns true = 消息已被成功消费（poller 可标记为已处理）；
@@ -81,6 +91,7 @@ export class DmePoller {
   private onMessage: OnMessageCallback | null = null;
   private onWelcome: OnWelcomeCallback | null = null;
   private onRescue: OnRescueCallback | null = null;
+  private onSessionAdvanced: OnSessionAdvancedCallback | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private batchSize = 3;
@@ -170,6 +181,20 @@ export class DmePoller {
     this.onMessage = null;
     this.onWelcome = null;
     this.onRescue = null;
+    this.onSessionAdvanced = null;
+  }
+
+  /**
+   * 只读访问当前会话表（push 注册 / wake 历史初始化用）。
+   * 返回内部 Map 的快照视图——调用方不得修改。
+   */
+  getSessionsSnapshot(): ReadonlyMap<string, MlsSession> {
+    return this.sessions;
+  }
+
+  /** 注册会话推进回调（commit 应用后触发，decrypt 前快照旧状态）。替换式。 */
+  setOnSessionAdvanced(cb: OnSessionAdvancedCallback | null): void {
+    this.onSessionAdvanced = cb;
   }
 
   async pollOnce(): Promise<void> {
@@ -449,6 +474,10 @@ export class DmePoller {
           }
         }
 
+        // ⚠️ decrypt 之前快照：commit 应用会推进 exporterSecret 与成员数，
+        //    push 历史滚动需要「推进前」的值（web-push 计划 C11/C12）。
+        const prevExporterSecret = session.getExporterSecret();
+        const membersBefore = session.getMemberDids().length;
         const ciphertext = base64urlToBytes(env.payload);
           const result = await session.decrypt(ciphertext);
 
@@ -463,6 +492,19 @@ export class DmePoller {
               plaintext: new TextDecoder().decode(result.plaintext),
               envelope: env,
             });
+          }
+
+          if (result.isCommit && this.onSessionAdvanced) {
+            try {
+              this.onSessionAdvanced({
+                groupId: ctx.groupId,
+                prevExporterSecret,
+                membersBefore,
+                membersAfter: session.getMemberDids().length,
+              });
+            } catch (cbErr) {
+              console.error('DmePoller: onSessionAdvanced callback failed:', cbErr);
+            }
           }
 
           const genBefore = session.getExpectedGeneration(ctx.senderLeafIndex);

@@ -1,0 +1,320 @@
+/**
+ * push/registration.ts - push 注册管理器（匿名、全量 PUT、双因子激活）。
+ *
+ * 生命周期：
+ *   enable() → sync()：无订阅则先订阅（transport），然后 registerPush
+ *     （无 secret → pending，响应下发 registrationSecret）→ server 发
+ *     verify push（{"t":"v","n":nonce}）→ handleVerifyPush() 激活。
+ *   状态推进（轮换/commit）→ sync()：token 集合变化 → 带 secret 全量 PUT。
+ *   disable() → unregister + transport.unsubscribe + 清理本地键。
+ *
+ * 滥用防线只有双因子（endpoint 所有权证明）；本地键不进身份备份
+ * （push:* 在 DmeStorage 的 did 前缀下，登出 clear() 随账号清理）。
+ */
+
+import type { DmeStorage } from '../storage/db';
+import type { DmePds } from '../atproto/pds';
+import type { DmePoller } from '../poll/poller';
+import type { PushTransport, PushSubscriptionPayload } from './transport';
+import { deriveWakeToken } from '../crypto/wake-token';
+
+const KEY_ENABLED = 'push:enabled';
+const KEY_STATUS = 'push:status';
+const KEY_SECRET = 'push:registrationSecret';
+const KEY_SUBSCRIPTION = 'push:subscription';
+
+const SYNC_DEBOUNCE_MS = 2_000;
+/** pending 下自动重 PUT：每回合 ≤2 次、间隔 ≥30s（服务端验证重发有限速语义）。 */
+const PENDING_RETRY_MAX = 2;
+const PENDING_RETRY_INTERVAL_MS = 30_000;
+/** embed 模式订阅失败（宿主未实现/超时）的退避窗口。 */
+const EMBED_SUBSCRIBE_BACKOFF_MS = 10 * 60_000;
+
+export type PushStatus = 'active' | 'pending' | null;
+
+export class PushRegistrationManager {
+  private readonly storage: DmeStorage;
+  private readonly pds: DmePds;
+  private readonly transport: PushTransport;
+  private readonly getPoller: () => DmePoller | null;
+  private readonly getDid: () => string;
+
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncing = false;
+  private pendingRetryCount = 0;
+  private lastPendingRetryAt = 0;
+  private lastSyncedTokens: string[] | null = null;
+  private embedSubscribeFailedUntil = 0;
+  // r8：登出时 storage 可能已被 clear()，secret/endpoint 需内存缓存兜底，
+  // 否则 unregister 无法执行、旧注册会一直向本设备推送。
+  private cachedSecret: string | null = null;
+  private cachedEndpoint: string | null = null;
+
+  constructor(params: {
+    storage: DmeStorage;
+    pds: DmePds;
+    transport: PushTransport;
+    getPoller: () => DmePoller | null;
+    getDid: () => string;
+  }) {
+    this.storage = params.storage;
+    this.pds = params.pds;
+    this.transport = params.transport;
+    this.getPoller = params.getPoller;
+    this.getDid = params.getDid;
+  }
+
+  // ------------------------------------------------------------------
+  // 本地状态读写
+  // ------------------------------------------------------------------
+
+  async isEnabled(): Promise<boolean> {
+    return (await this.storage.getRaw(KEY_ENABLED)) === 'true';
+  }
+
+  async getStatus(): Promise<PushStatus> {
+    const v = await this.storage.getRaw(KEY_STATUS);
+    return v === 'active' ? 'active' : v === 'pending' ? 'pending' : null;
+  }
+
+  private async setStatus(status: PushStatus): Promise<void> {
+    if (status === null) {
+      await this.storage.deleteRaw(KEY_STATUS);
+    } else {
+      await this.storage.putRaw(KEY_STATUS, status);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 开关
+  // ------------------------------------------------------------------
+
+  /** 开启推送：立即订阅 + 注册（绕过 debounce）。 */
+  async enable(): Promise<void> {
+    await this.storage.putRaw(KEY_ENABLED, 'true');
+    await this.doSync(true);
+  }
+
+  /** 关闭推送：注销 + 退订 + 清理本地键（历史表保留给 sender 处理）。 */
+  async disable(): Promise<void> {
+    await this.storage.putRaw(KEY_ENABLED, 'false');
+    const secret = (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
+    let endpoint: string | null = this.cachedEndpoint;
+    const subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
+    if (subRaw) {
+      try {
+        const sub = JSON.parse(subRaw) as PushSubscriptionPayload;
+        endpoint = sub.endpoint;
+      } catch {
+        // 保留内存缓存 endpoint
+      }
+    }
+    if (secret && endpoint) {
+      try {
+        await this.pds.unregisterPush(secret);
+      } catch (err) {
+        console.warn('[dme:push] unregister failed:', err);
+      }
+      try {
+        await this.transport.unsubscribe(endpoint, this.getDid());
+      } catch (err) {
+        console.warn('[dme:push] transport unsubscribe failed:', err);
+      }
+    }
+    await this.storage.deleteRaw(KEY_SECRET);
+    await this.storage.deleteRaw(KEY_SUBSCRIPTION);
+    await this.setStatus(null);
+    this.lastSyncedTokens = null;
+    this.pendingRetryCount = 0;
+    this.cachedSecret = null;
+    this.cachedEndpoint = null;
+  }
+
+  // ------------------------------------------------------------------
+  // sync（核心）
+  // ------------------------------------------------------------------
+
+  /** 触发一次同步（2s debounce；token/状态无变化则跳过）。 */
+  sync(): void {
+    if (this.syncTimer !== null) return;
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null;
+      this.doSync(false).catch((err) => {
+        console.warn('[dme:push] sync failed:', err);
+      });
+    }, SYNC_DEBOUNCE_MS);
+  }
+
+  /** 设置页「重试」按钮入口：绕过客户端节流立即 sync（仍受服务端约束）。 */
+  retryVerify(): void {
+    if (this.syncTimer !== null) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.doSync(true).catch((err) => {
+      console.warn('[dme:push] retryVerify failed:', err);
+    });
+  }
+
+  private computeTokenSet(poller: DmePoller | null): Promise<string[]> {
+    return (async () => {
+      if (!poller) return [];
+      const tokens: string[] = [];
+      for (const [groupId, session] of poller.getSessionsSnapshot()) {
+        try {
+          tokens.push(await deriveWakeToken(session.getExporterSecret(), groupId));
+        } catch (err) {
+          console.warn('[dme:push] deriveWakeToken failed for', groupId, err);
+        }
+      }
+      return tokens;
+    })();
+  }
+
+  private async doSync(force: boolean): Promise<void> {
+    if (this.syncing) return;
+    this.syncing = true;
+    try {
+      await this.syncInner(force);
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  private async syncInner(force: boolean): Promise<void> {
+    {
+      if (!(await this.isEnabled())) return;
+
+      const poller = this.getPoller();
+      const tokens = await this.computeTokenSet(poller);
+      const status = await this.getStatus();
+
+      // pending 且集合相同：仍重 PUT（触发服务端重发验证 push），
+      // 但受客户端节流（≤2 次/回合，间隔 ≥30s）；active 且集合相同 → 跳过。
+      const unchanged =
+        this.lastSyncedTokens !== null &&
+        tokens.length === this.lastSyncedTokens.length &&
+        tokens.every((t, i) => t === this.lastSyncedTokens![i]);
+      if (!force && status === 'active' && unchanged) {
+        return;
+      }
+      if (!force && status === 'pending' && unchanged) {
+        const now = Date.now();
+        if (this.pendingRetryCount >= PENDING_RETRY_MAX || now - this.lastPendingRetryAt < PENDING_RETRY_INTERVAL_MS) {
+          return;
+        }
+        this.pendingRetryCount++;
+        this.lastPendingRetryAt = now;
+      }
+
+      // 1. 确保订阅存在。
+      let subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
+      let sub: PushSubscriptionPayload | null = subRaw ? (JSON.parse(subRaw) as PushSubscriptionPayload) : null;
+      if (!sub) {
+        if (this.transport.mode === 'embed' && Date.now() < this.embedSubscribeFailedUntil) {
+          return; // 宿主未实现/超时退避中
+        }
+        const vapid = await this.pds.getPushVapid();
+        sub = await this.transport.subscribe(vapid.publicKey, this.getDid());
+        if (!sub) {
+          if (this.transport.mode === 'embed') {
+            this.embedSubscribeFailedUntil = Date.now() + EMBED_SUBSCRIBE_BACKOFF_MS;
+          }
+          console.warn('[dme:push] subscribe unavailable');
+          return;
+        }
+        subRaw = JSON.stringify(sub);
+        await this.storage.putRaw(KEY_SUBSCRIPTION, subRaw);
+      }
+
+      // 2. 全量 PUT 注册（带 secret 或首次无 secret）。
+      const secret = await this.storage.getRaw(KEY_SECRET);
+      const { status: httpStatus, data } = await this.pds.registerPush({
+        registrationSecret: secret ?? undefined,
+        tokens,
+        endpoint: sub.endpoint,
+        keys: sub.keys,
+      });
+
+      if (httpStatus === 404) {
+        // pending 已过期（r7）：清 secret 以无 secret 重新注册。
+        // r8（review medium7）：直接走 syncInner 绕过 syncing 守卫，
+        // 否则重注册会被自己吞掉、只能等下一次外部触发。
+        await this.storage.deleteRaw(KEY_SECRET);
+        await this.setStatus(null);
+        this.lastSyncedTokens = null;
+        await this.syncInner(true);
+        return;
+      }
+      if (httpStatus === 400 && (data as { error?: string })?.error === 'EndpointNotAllowed') {
+        console.warn('[dme:push] endpoint rejected by server whitelist');
+        return;
+      }
+      if (httpStatus === 429 || httpStatus >= 500) {
+        console.warn('[dme:push] register transient failure:', httpStatus);
+        return;
+      }
+      if (httpStatus !== 200 && httpStatus !== 201) {
+        console.warn('[dme:push] register failed:', httpStatus, data);
+        return;
+      }
+
+      if (data.registrationSecret && data.registrationSecret !== secret) {
+        await this.storage.putRaw(KEY_SECRET, data.registrationSecret);
+      }
+      this.cachedSecret = data.registrationSecret ?? secret;
+      this.cachedEndpoint = sub.endpoint;
+      const newStatus = data.status === 'active' ? 'active' : 'pending';
+      await this.setStatus(newStatus);
+      if (newStatus === 'pending') {
+        this.lastPendingRetryAt = Date.now();
+      } else {
+        this.pendingRetryCount = 0;
+      }
+      this.lastSyncedTokens = tokens;
+      console.log('[dme:push] sync done, status =', newStatus, 'tokens =', tokens.length);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // verify push 处理
+  // ------------------------------------------------------------------
+
+  /**
+   * 处理 verify push（{"t":"v","n":nonce}）。任何失败只 warn、不改状态——
+   * E3 广播下别的 iframe 的 nonce 会到达本 iframe，串扰失败不得打回本注册；
+   * 只有 register 返回 404 才触发重注册（C4）。
+   */
+  async handleVerifyPush(nonce: string): Promise<void> {
+    const secret = await this.storage.getRaw(KEY_SECRET);
+    if (!secret) {
+      console.warn('[dme:push] verify: no local secret');
+      return;
+    }
+    try {
+      const { status, data } = await this.pds.verifyPush(secret, nonce);
+      if (status === 200 && data.status === 'active') {
+        await this.setStatus('active');
+        this.pendingRetryCount = 0;
+        console.log('[dme:push] verified');
+      } else {
+        console.warn('[dme:push] verify failed:', status, data);
+      }
+    } catch (err) {
+      console.warn('[dme:push] verify error:', err);
+    }
+  }
+
+  /**
+   * 浏览器重签订阅（pushsubscriptionchange 广播 / SUBSCRIPTION_CHANGED）：
+   * 清本地订阅与状态（secret 保留——服务端注册仍有效，PUT 会走 S5(c)
+   * 重新 pending + 新 nonce），随后 sync() 走重新订阅/注册。
+   */
+  async handleSubscriptionReset(): Promise<void> {
+    await this.storage.deleteRaw(KEY_SUBSCRIPTION);
+    await this.setStatus(null);
+    this.lastSyncedTokens = null;
+    this.embedSubscribeFailedUntil = 0;
+    this.sync();
+  }
+}

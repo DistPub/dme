@@ -27,6 +27,7 @@ dme-client/
     ├── crypto/           # MLS 加密模块（见 crypto/AGENTS.md）
     ├── atproto/          # session.ts / pds.ts / did.ts
     ├── handshake/        # handshake.ts / invite.ts / invite-native.ts(.web.ts) / invite-shared.ts / qr-encode.ts / qr-decode.ts / group-invite.ts
+    ├── push/             # Web Push（transport standalone/embed/none + registration + sender K=2 历史）
     ├── poll/poller.ts    # 5-15s 随机间隔轮询 + LRU 去重 + 批量预计算 future queueId + polling 重入保护 + inFlightQueueIds 防重复投递
     ├── storage/db.ts     # AsyncStorage，key 前缀 dme:<did>:
     ├── state/AppContext.tsx  # 全局状态（17 字段，28 action）
@@ -36,6 +37,10 @@ dme-client/
     └── types/            # navigation.ts (RootStackParamList) + qrcode.d.ts
 ```
 
+## 约定（Web Push）
+
+- push 仅加速器，轮询兜底；wake 失败静默（3s 超时 fire-and-forget）；`push:*` 本地键不进 `FullBackupData`。
+
 ## 快速定位
 
 | 任务 | 位置 |
@@ -43,6 +48,9 @@ dme-client/
 | 添加新屏幕 | `src/types/navigation.ts` 加路由 + `src/ui/` 新文件 |
 | 修改全局状态 | `src/state/AppContext.tsx` |
 | 改轮询逻辑 | `src/poll/poller.ts` |
+| 改 Web Push（wake token / 注册 / SW） | `src/crypto/wake-token.ts` + `src/push/` + `public/dme-push-sw.js`（**每个 push 必须 showNotification，iOS 规则**） |
+| 改 push 注册状态机 | `src/push/registration.ts`（全量 PUT + 双因子激活；`push:*` 键不进身份备份） |
+| 改发送方唤醒 | `src/push/sender.ts`（K=2 历史；延迟 2s wake；减员 commit K=1） |
 | 改存储 key | `src/storage/db.ts` |
 | 改 PDS/DID 交互 | `src/atproto/` |
 | 文件加密 | `src/crypto/file-crypto.ts`（逐块 AES-256-GCM 加解密） |

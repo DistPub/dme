@@ -20,6 +20,12 @@ export const WELCOME_QUEUEID_LABEL = 'dme-welcome';
 /** Label for message queueId derivation (domain separation). */
 export const MESSAGE_QUEUEID_LABEL = 'DME-lookup';
 
+/** Label for web push wake token derivation (domain separation). */
+export const WAKE_TOKEN_LABEL = 'DME-wake';
+
+/** Wake token length in bytes. */
+export const WAKE_TOKEN_LENGTH = 32;
+
 /** KeyPackage lifetime in days (informational; defaultLifetime used). */
 export const KEYPACKAGE_LIFETIME_DAYS = 7;
 

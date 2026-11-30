@@ -27,3 +27,5 @@
   Cache-Control: no-cache
 /workbox-*.js
   Cache-Control: no-cache
+/dme-push-sw.js
+  Cache-Control: no-cache

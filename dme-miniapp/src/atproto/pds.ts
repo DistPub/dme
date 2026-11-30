@@ -220,6 +220,22 @@ export class DmePds {
   }
 
   /**
+   * Web Push 发送方唤醒（r8 自 dme-client 同步）：按目标会话的 wakeToken
+   * 调 AppView，server 按 token → registrations 异步扇出。fire-and-forget
+   * 语义由调用方负责（本方法失败直接抛错）。
+   */
+  async wake(tokens: string[]): Promise<void> {
+    if (tokens.length === 0) return;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.gatewayUrl) headers['dme-server'] = this.serverUrl;
+    await xrpcPostJson(
+      joinUrl(this.getBaseUrl(), 'xrpc/dme.push.wake'),
+      { tokens },
+      { headers },
+    );
+  }
+
+  /**
    * 写入加密的身份私钥备份（upsert，rkey 固定为 "self"）。
    * meta 为外层明文元数据（设备短码 / 平台 / 会话指纹），仅供展示与
    * 覆盖提示，恢复流程不读它；缺省时不写字段（向后兼容旧记录）。

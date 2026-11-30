@@ -133,6 +133,83 @@ export class DmePds {
     return data.envelopes;
   }
 
+  // -----------------------------------------------------------------------
+  // Web Push（发送方唤醒模型）
+  // -----------------------------------------------------------------------
+
+  /** push 请求公共头：网关模式带 dme-server header。 */
+  private pushHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.gatewayUrl) {
+      headers['dme-server'] = this.serverUrl;
+    }
+    return headers;
+  }
+
+  private async pushPost(path: string, body: unknown): Promise<{ status: number; data: any }> {
+    const response = await fetch(`${this.getBaseUrl()}${path}`, {
+      method: 'POST',
+      headers: this.pushHeaders(),
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, data };
+  }
+
+  /** 获取 VAPID 公钥（PushManager.subscribe 的 applicationServerKey）。 */
+  async getPushVapid(): Promise<{ publicKey: string }> {
+    const headers: Record<string, string> = {};
+    if (this.gatewayUrl) {
+      headers['dme-server'] = this.serverUrl;
+    }
+    const response = await fetch(`${this.getBaseUrl()}/xrpc/dme.push.vapid`, { headers });
+    if (!response.ok) {
+      throw new Error(`getPushVapid: ${response.status} ${response.statusText}`);
+    }
+    return (await response.json()) as { publicKey: string };
+  }
+
+  /**
+   * 注册 push（全量 PUT 语义）。
+   * 无 registrationSecret → pending（响应含新 secret，状态 "pending"）；
+   * 有 secret 且激活 → 200 "active"；endpoint/keys 变化 → 重新 pending。
+   */
+  async registerPush(req: {
+    registrationSecret?: string;
+    tokens: string[];
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  }): Promise<{ status: number; data: { registrationSecret?: string; status: string } }> {
+    return this.pushPost('/xrpc/dme.push.register', req);
+  }
+
+  /** 双因子激活：pending 的 secret + verify push 里的 nonce → active。 */
+  async verifyPush(registrationSecret: string, nonce: string): Promise<{ status: number; data: { status: string } }> {
+    return this.pushPost('/xrpc/dme.push.verify', { registrationSecret, nonce });
+  }
+
+  /** 删除本设备的 push 注册（owner 换新/登出）。 */
+  async unregisterPush(registrationSecret: string): Promise<void> {
+    const { status } = await this.pushPost('/xrpc/dme.push.unregister', { registrationSecret });
+    if (status !== 200 && status !== 404) {
+      throw new Error(`unregisterPush: ${status}`);
+    }
+  }
+
+  /** 发送方唤醒：写完信封后按目标会话的 wakeToken 调用（202 异步扇出）。 */
+  async wake(tokens: string[], signal?: AbortSignal): Promise<void> {
+    if (tokens.length === 0) return;
+    const response = await fetch(`${this.getBaseUrl()}/xrpc/dme.push.wake`, {
+      method: 'POST',
+      headers: this.pushHeaders(),
+      body: JSON.stringify({ tokens }),
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`wake: ${response.status} ${response.statusText}`);
+    }
+  }
+
   /**
    * 将加密的身份私钥备份写入 PDS（upsert，rkey 固定为 "self"）。
    * meta 为外层明文元数据（设备短码 / 平台 / 会话指纹），仅供展示与

@@ -34,6 +34,10 @@ import { generateIdentityKeys } from '../crypto/identity';
 import type { IdentityKeys } from '../crypto/identity';
 import { MlsSession } from '../crypto/mls-session';
 import { deliverCommitViaGroupSpace } from './commit-delivery';
+import { WakeSender } from '../push/sender';
+import { PushRegistrationManager } from '../push/registration';
+import { selectPushTransport, type PushTransport } from '../push/transport';
+import { deriveWakeToken } from '../crypto/wake-token';
 import { clearBackupPassword, getBackupPassword, saveBackupPassword } from '../crypto/password-cache';
 import { maybeRotateGroups, type RotationDeps } from '../crypto/rotation';
 import type { BackupLockHandle, RotationClaimStore } from '../crypto/rotation-claim';
@@ -314,6 +318,9 @@ interface AppState {
   pendingWelcomes: PendingWelcome[];
   keyPackagePool: KeyPackagePoolEntry[];
   chatListVersion: number;
+  pushEnabled: boolean;
+  pushStatus: 'active' | 'pending' | null;
+  pushTransportMode: 'standalone' | 'embed' | 'none';
   pollBatchSize: number;
   keyRotationIntervalMs: number;
   backupRequired: boolean;
@@ -377,6 +384,9 @@ interface AppActions {
   acceptInviteQr: (qrString: string) => Promise<void>;
   refreshKeyPackagePool: () => Promise<void>;
   setPollBatchSize: (size: number) => Promise<void>;
+  enablePush: () => Promise<void>;
+  disablePush: () => Promise<void>;
+  retryVerifyPush: () => Promise<void>;
   setKeyRotationIntervalMs: (ms: number) => Promise<void>;
   setAppViewProxy: (proxy: string) => Promise<void>;
   setServerUrl: (url: string) => Promise<void>;
@@ -423,6 +433,15 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   const [identityKeys, setIdentityKeys] = useState<IdentityKeys | null>(null);
   const [poller, setPoller] = useState<DmePoller | null>(null);
   const [pds, setPds] = useState<DmePds | null>(null);
+
+  // Web Push（发送方唤醒模型）：sender/manager/transport 与账号同生命周期。
+  // refs 保证 sendEnvelope/wake 回调读到最新实例而不依赖闭包新鲜度。
+  const pushSenderRef = useRef<WakeSender | null>(null);
+  const pushManagerRef = useRef<PushRegistrationManager | null>(null);
+  const pushTransportRef = useRef<PushTransport | null>(null);
+  const pollerRef = useRef<DmePoller | null>(null);
+  const pdsRef = useRef<DmePds | null>(null);
+  const didRef = useRef<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [groups, setGroups] = useState<string[]>([]);
@@ -455,6 +474,127 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   const handleRescueMessageRef = useRef<(groupId: string, payloadBase64url: string, queueId: string) => Promise<boolean>>(async () => false);
 
   const activeConversationRef = useRef<string | null>(null);
+
+  // -----------------------------------------------------------------------
+  // Web Push（发送方唤醒模型）——状态与栈初始化
+  // -----------------------------------------------------------------------
+
+  const [pushEnabledState, setPushEnabledState] = useState(false);
+  const [pushStatusState, setPushStatusState] = useState<'active' | 'pending' | null>(null);
+  // 运行环境在页面生命周期内不变，initializer 求值一次即可
+  const [pushTransportModeState] = useState<'standalone' | 'embed' | 'none'>(() => selectPushTransport().mode);
+
+  useEffect(() => { pollerRef.current = poller; }, [poller]);
+  useEffect(() => { pdsRef.current = pds; }, [pds]);
+  useEffect(() => { didRef.current = session?.did ?? ''; }, [session]);
+
+  // r8（review HIGH1）：commit 应用 → wake 历史滚动 / 减员重置。
+  // 与 dme-miniapp 同构：membersAfter < membersBefore → 全员 K=1。
+  useEffect(() => {
+    const sender = pushSenderRef.current;
+    if (!poller || !sender) return;
+    poller.setOnSessionAdvanced((info) => {
+      if (info.membersAfter < info.membersBefore) {
+        sender.resetAfterShrink(info.groupId);
+        return;
+      }
+      deriveWakeToken(info.prevExporterSecret, info.groupId)
+        .then((prevToken) => sender.onSessionAdvanced(info.groupId, prevToken))
+        .catch((err) => console.warn('[dme:push] wake history roll failed:', err));
+    });
+    return () => { poller.setOnSessionAdvanced(null); };
+  }, [poller]);
+
+  const refreshPushState = useCallback(async (): Promise<void> => {
+    const manager = pushManagerRef.current;
+    if (!manager) return;
+    setPushEnabledState(await manager.isEnabled());
+    setPushStatusState(await manager.getStatus());
+  }, []);
+
+  // push 栈装配：storage+pds+session 就绪时建立并挂 wake/订阅变更转发；
+  // session 变化（登出）仅清理 handler（disable 在 logout 流程内先行调用）。
+  useEffect(() => {
+    if (!storage || !pds || !session) return;
+    if (!pushSenderRef.current) pushSenderRef.current = new WakeSender();
+    void pushSenderRef.current.init(storage);
+    if (!pushTransportRef.current) pushTransportRef.current = selectPushTransport();
+    const transport = pushTransportRef.current;
+    if (!pushManagerRef.current) {
+      pushManagerRef.current = new PushRegistrationManager({
+        storage,
+        pds,
+        transport,
+        getPoller: () => pollerRef.current,
+        getDid: () => didRef.current,
+      });
+    }
+    const manager = pushManagerRef.current;
+    transport.onWake((payload) => {
+      const p = payload as { t?: string; n?: string } | null;
+      if (p && p.t === 'v') {
+        void manager.handleVerifyPush(p.n ?? '');
+      } else {
+        // wake：立即拉取一次（r7：无拉空重试，漏了由常规轮询兜底）
+        void pollerRef.current?.pollOnce();
+      }
+    });
+    transport.onSubscriptionChanged(() => {
+      // 浏览器重签订阅（pushsubscriptionchange）：清本地订阅/状态走重新注册
+      void manager.handleSubscriptionReset();
+    });
+    void refreshPushState();
+    void manager.sync();
+    const onVisible = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        manager.sync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      transport.onWake(null);
+      transport.onSubscriptionChanged(null);
+    };
+  }, [storage, pds, session, refreshPushState]);
+
+  /**
+   * 统一信封发送入口：wakeGroupId 为空（KeyPackage welcome / rescue 等
+   * 无共享 session 的路径）→ 直接 createEnvelope 不唤醒；否则走
+   * sendEnvelopeWithWake（createEnvelope 成功后延迟 2s wake）。
+   */
+  const sendEnvelope = useCallback(async (
+    envelope: DmeEnvelope,
+    wakeGroupId?: string,
+    extraTokens?: string[],
+  ): Promise<void> => {
+    const pdsInstance = pdsRef.current;
+    if (!pdsInstance) throw new Error('sendEnvelope: pds not ready');
+    const sender = pushSenderRef.current;
+    if (sender && wakeGroupId) {
+      await sender.sendEnvelopeWithWake(pdsInstance, pollerRef.current, envelope, wakeGroupId, extraTokens);
+    } else {
+      await pdsInstance.createEnvelope(envelope);
+    }
+  }, []);
+
+  const enablePush = useCallback(async (): Promise<void> => {
+    const manager = pushManagerRef.current;
+    if (!manager) throw new Error('push not ready');
+    await manager.enable();
+    await refreshPushState();
+  }, [refreshPushState]);
+
+  const disablePush = useCallback(async (): Promise<void> => {
+    await pushManagerRef.current?.disable();
+    pushSenderRef.current?.cancelPending();
+    await refreshPushState();
+  }, [refreshPushState]);
+
+  const retryVerifyPush = useCallback(async (): Promise<void> => {
+    await pushManagerRef.current?.retryVerify();
+    await refreshPushState();
+  }, [refreshPushState]);
   const chatActiveRef = useRef<boolean>(false);
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -880,11 +1020,23 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
+      // r8：登出先注销 push（secret 在 storage 清空前仍可用——manager 内有
+      // 内存缓存），再取消未触发的延迟 wake，最后清引用。
+      try {
+        await pushManagerRef.current?.disable();
+      } catch (pushErr) {
+        console.warn('Logout: push disable failed:', pushErr);
+      }
+      pushSenderRef.current?.cancelPending();
+      pushManagerRef.current = null;
+      pushSenderRef.current = null;
       setSession(null);
       setStorage(null);
       setIdentityKeys(null);
       setPds(null);
       setPoller(null);
+      setPushEnabledState(false);
+      setPushStatusState(null);
       setError(null);
       setGroups([]);
       setPendingWelcomes([]);
@@ -1063,6 +1215,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   // 元数据缺失（旧记录或读取失败）→ 正常写入，绝不阻断。
   const triggerBackupAfterAdvance = useCallback(async (tag: string): Promise<void> => {
     if (!storage || !pds || !identityKeys) return;
+    // r8：所有「会话推进」都会经过这里（备份点 = 推进点），顺带刷新 push
+    // 注册（token 集合可能已随 epoch 变化；内部幂等，集合相同则跳过）。
+    pushManagerRef.current?.sync();
     try {
       const cachedPassword = await getBackupPassword();
       if (cachedPassword) {
@@ -1439,7 +1594,17 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         poller.addSession(groupId, restored);
       },
       putMlsSession: (groupId, serialized) => storage.putMlsSession(groupId, serialized),
-      createEnvelope: (envelope) => pds.createEnvelope(envelope),
+      createEnvelope: (envelope, groupId, extra) => {
+        const send = pushSenderRef.current
+          ? pushSenderRef.current.sendEnvelopeWithWake(pdsRef.current!, pollerRef.current, envelope, groupId, extra)
+          : pdsRef.current!.createEnvelope(envelope);
+        // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
+        // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
+        return send.then((result) => {
+          if (extra && extra[0]) pushSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
+          return result;
+        });
+      },
       getIntervalMs: () => storage.getKeyRotationIntervalMs(),
       getLastRotationAt: (groupId) => storage.getLastRotationAt(groupId),
       setLastRotationAt: (groupId, ts) => storage.setLastRotationAt(groupId, ts),
@@ -1713,7 +1878,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       createdAt,
       messageType: 'welcome',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope);
 
     setGroups((prev) => [...prev, result.groupId]);
     setChatListVersion((v) => v + 1);
@@ -2045,7 +2210,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       createdAt,
       messageType: 'welcome',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope);
 
     await storage.clearRescueInvite(groupId);
     setPendingRescueInvites((prev) => prev.filter((i) => i.groupId !== groupId));
@@ -2134,7 +2299,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope);
 
     // 旧的 PendingWelcome（同会话更早发起、queueId 不同）一并清理，
     // 避免孤儿通道永远留在轮询集合里。⚠️ 必须在 setRescueCallback 覆盖前读。
@@ -3044,6 +3209,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                   try {
                     const { commitMessage } = await groupSession.removeMember(leafIndex);
                     await msgStorage.putMlsSession(left.groupId, groupSession.serialize());
+                    // r8：群会话已减员推进 → wake 历史全员 K=1（不再唤醒已离开者）
+                    pushSenderRef.current?.resetAfterShrink(left.groupId);
                     await msgStorage.setCommitSeq(claimSeq);
                     // 备份点：群主执行退群清理 commit，群会话状态推进，
                     // 立即联动备份（其他端恢复后才有含此次移除的新状态）
@@ -3077,7 +3244,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                         groupSeq: seqMeta.seq,
                         ...(seqMeta.parentQueueId ? { parentQueueId: seqMeta.parentQueueId } : {}),
                       };
-                      await pds.createEnvelope(envelope);
+                      await sendEnvelope(envelope, member.did);
                       await msgStorage.appendGroupCommitQueueId(
                         left.groupId,
                         seqMeta.seq,
@@ -3289,7 +3456,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       messageType: 'application',
     };
     try {
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, groupId);
     } catch (err) {
       // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
       await storage.deleteMessage(groupId, msg.id);
@@ -3359,7 +3526,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       messageType: 'application',
     };
     try {
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, groupId);
     } catch (err) {
       // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
       await storage.deleteMessage(groupId, msg.id);
@@ -3494,14 +3661,14 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     const encResult = await mlsSession.encrypt(manifestBytes);
     await storage.putMlsSession(conversationId, mlsSession.serialize());
     try {
-      await pds.createEnvelope({
+      await sendEnvelope({
         $type: 'dme.queue.envelope',
         queueId: encResult.queueId,
         payload: bytesToBase64url(encResult.ciphertext),
         blobCids: uploadResult.blobRefs,
         createdAt: new Date().toISOString(),
         messageType: 'application',
-      });
+      }, conversationId);
     } catch (err) {
       // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
       console.error('sendFileMessage: manifest send failed', err);
@@ -3635,14 +3802,14 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     const encResult = await mlsSession.encrypt(manifestBytes);
     await storage.putMlsSession(conversationId, mlsSession.serialize());
     try {
-      await pds.createEnvelope({
+      await sendEnvelope({
         $type: 'dme.queue.envelope',
         queueId: encResult.queueId,
         payload: bytesToBase64url(encResult.ciphertext),
         blobCids: uploadResult.blobRefs,
         createdAt: new Date().toISOString(),
         messageType: 'application',
-      });
+      }, conversationId);
     } catch (err) {
       // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
       console.error('retryUploadFileMessage: manifest send failed', err);
@@ -3732,7 +3899,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope, conversationId);
 
     setChatListVersion((v) => v + 1);
   }, [session, storage, pds, poller]);
@@ -3808,7 +3975,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, friendDid);
 
       const friendHandle = await resolveHandleCached(friendDid);
       await storage.putMessage({
@@ -3929,7 +4096,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
           createdAt: new Date().toISOString(),
           messageType: 'application',
         };
-        await pds.createEnvelope(envelope);
+        await sendEnvelope(envelope, invite.inviterDid);
       } catch (err) {
         await releaseClaim();
         throw err;
@@ -3962,7 +4129,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, invite.inviterDid);
 
       await storage.updatePendingInviteStatus(inviteId, 'rejected');
     }
@@ -4076,7 +4243,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, invite.inviteeDid);
 
       await storage.updatePendingInviteStatus(invite.inviteId, 'cancelled');
     }
@@ -4102,7 +4269,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, invite.inviteeDid);
     }
 
     // 注：建群阶段的 commit 投递保留成对 1v1 通道——committer 恒为 creator，
@@ -4135,7 +4302,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
           groupSeq: seqMeta.seq,
           ...(seqMeta.parentQueueId ? { parentQueueId: seqMeta.parentQueueId } : {}),
         };
-        await pds.createEnvelope(envelope);
+        await sendEnvelope(envelope, memberDid);
         await storage.appendGroupCommitQueueId(groupId, seqMeta.seq, encResult.queueId);
       }
     }
@@ -4212,7 +4379,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope, friendDid);
 
     const friendHandle = await resolveHandleCached(friendDid);
     await storage.putMessage({
@@ -4268,7 +4435,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, groupId);
     }
 
     const dissolvedInfo: GroupInfo = { ...groupInfo, dissolved: true };
@@ -4300,6 +4467,8 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     // Phase 1.0：先快照「提交前状态」——commit 包装信封必须用旧 epoch 加密，
     // 投进群自己的 queueId 空间（不再依赖成对 1v1 会话，见 commit-delivery.ts）
     const preCommitState = mlsSession.serialize();
+    // r8：pre-commit wake token 在同一快照点派生（exporterSecret 仍为旧 epoch）
+    const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
 
     // 宣言门禁（约定7）：踢人 commit 前必须先宣言；taken/stale 已置标记
     // 提示恢复备份，fail-closed 静默放弃本次操作
@@ -4331,7 +4500,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
           createdAt: new Date().toISOString(),
           messageType: 'application',
         };
-        await pds.createEnvelope(envelope);
+        await sendEnvelope(envelope, memberDid);
       }
 
       // 谱系账本（group-fork-plan.md 3.1）：预留 per-group seq
@@ -4341,11 +4510,15 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         preCommitStateSerialized: preCommitState,
         groupId,
         commitMessage,
-        createEnvelope: (envelope) => pds.createEnvelope(envelope),
+        // r8：commit 信封用 pre-commit 状态加密（投进群 queueId 空间），wake
+        // 必须带 pre-commit token；投递成功后全员 K=1（被踢者不再被后续消息唤醒）。
+        createEnvelope: (envelope) =>
+          sendEnvelope(envelope, groupId, [preCommitWakeToken]),
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });
       await storage.appendGroupCommitQueueId(groupId, seqMeta.seq, delivered.queueId);
+      pushSenderRef.current?.resetAfterShrink(groupId);
     } catch (err) {
       // commit/投递失败：从提交前快照回滚内存态与存储态、释放宣言
       // （避免虚高水位），绝不让「本地已换代而 commit 未投出」落盘
@@ -4393,7 +4566,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(metaEnvelope);
+      await sendEnvelope(metaEnvelope, groupId);
     } catch (err) {
       console.warn('removeMemberFromGroup: metadata broadcast failed (best-effort)', err);
     }
@@ -4427,7 +4600,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     if (claimSeq === null) return;
 
     const newMembers: GroupMember[] = [];
-    const commitsWithTargets: { commitMessage: Uint8Array; preCommitState: string; targetDids: string[] }[] = [];
+    const commitsWithTargets: { commitMessage: Uint8Array; preCommitState: string; preCommitWakeToken: string; targetDids: string[] }[] = [];
     const existingDids = new Set(groupInfo.members.map((m) => m.did));
 
     try {
@@ -4440,6 +4613,8 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
 
       // Phase 1.0：每个 commit 产生前快照，投递改走群 queueId 空间（见 commit-delivery.ts）
       const preCommitState = mlsSession.serialize();
+      // r8：pre-commit wake token（此时刻 exporterSecret 仍是本条 commit 前的 epoch）
+      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
       const { welcome, commitMessage } = await mlsSession.addMember(keyPackage);
 
       const welcomeMsg = createGroupWelcome({
@@ -4462,12 +4637,13 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
           createdAt: new Date().toISOString(),
           messageType: 'application',
         };
-        await pds.createEnvelope(envelope);
+        await sendEnvelope(envelope, invite.inviteeDid);
       }
 
       commitsWithTargets.push({
         commitMessage,
         preCommitState,
+        preCommitWakeToken,
         targetDids: [...existingDids].filter((d) => d !== session.did),
       });
 
@@ -4477,14 +4653,20 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
 
     await storage.putMlsSession(groupId, mlsSession.serialize());
 
-    for (const { commitMessage, preCommitState } of commitsWithTargets) {
+    for (const { commitMessage, preCommitState, preCommitWakeToken } of commitsWithTargets) {
       // 谱系账本（group-fork-plan.md 3.1）：每条 commit 独立预留 seq
       const seqMeta = await storage.reserveGroupCommit(groupId);
       const delivered = await deliverCommitViaGroupSpace({
         preCommitStateSerialized: preCommitState,
         groupId,
         commitMessage,
-        createEnvelope: (envelope) => pds.createEnvelope(envelope),
+        // r8：commit 信封用 pre-commit 状态加密，wake 带 pre-commit token；
+        // 投递成功即滚动 wake 历史（本机 commit 不经本机 poller）。
+        createEnvelope: (envelope) =>
+          sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
+            pushSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
+            return result;
+          }),
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });
@@ -4529,7 +4711,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(metaEnvelope);
+      await sendEnvelope(metaEnvelope, groupId);
     } catch (err) {
       console.warn('addAcceptedMembersToGroup: metadata broadcast failed (best-effort)', err);
     }
@@ -4577,7 +4759,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope, member.did);
     }
 
     poller.removeSession(groupId);
@@ -4649,7 +4831,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await pds.createEnvelope(envelope);
+    await sendEnvelope(envelope, groupId);
 
     // 本机即权威：清除 forked 标记（不清 sibling-rotated / desynced——那
     // 些标记语义不同，各有各的恢复路径），并联动备份（备份让非权威的
@@ -4857,6 +5039,12 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       soundEnabled,
       embedMismatch,
       embedTokenApplied,
+      pushEnabled: pushEnabledState,
+      pushStatus: pushStatusState,
+      pushTransportMode: pushTransportModeState,
+      enablePush,
+      disablePush,
+      retryVerifyPush,
       loginStep,
       loginFormSnapshot,
       login,

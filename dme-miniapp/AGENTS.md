@@ -292,3 +292,14 @@ grep -o "560px" dist/pages/pkg-chat/qr-display/index.js | wc -l        # 0（内
 - `verify-artifact.mjs` 依赖 `mls-noble-kdf.ts` 末尾挂在 `globalThis.__dmeTestGetNobleMlsImpl` 的钩子（小程序运行时不读取，无副作用），**不要删**。脚本尾部的 `[dme:storage]` 警告是沙箱没有 wx API 的预期噪音。
 - LogoSpinner 自带全屏 fixed 定位（inset:0 + flex 居中 + 白底 + z-index 9999），所有过渡页直接用，调用方不要再套居中容器；setup 的 checking/done 态 early-return 纯启动屏。
 - 图片压缩 venv：`~/.workbuddy/binaries/python/envs/default`（Pillow）。
+
+## 11. Web Push 同步记录（2026-11-30，r8）
+
+- **结论**：小程序无 web push 订阅能力（无 Service Worker / Notification），**不移植** `dme-client/src/push/**` 与 embed 协议；**移植发送侧 wake**——小程序发出的消息需要能唤醒 web 端。
+- 移植内容：
+  - `src/crypto/wake-token.ts`（自 dme-client 同版拷贝）+ `mls-config.ts` 的 `WAKE_TOKEN_LABEL = 'DME-wake'` / `WAKE_TOKEN_LENGTH = 32`；
+  - `src/atproto/pds.ts` 新增 `wake(tokens[])`（`xrpcPostJson` 到 `/xrpc/dme.push.wake`，网关带 `dme-server` header）；
+  - `src/push/wake-sender.ts`：`WakeSender`（K=2 历史持久化 `push:wakeHistory`、`sendEnvelopeWithWake` 延迟 2s 后 fire-and-forget wake、3s 超时）；
+  - `src/state/AppContext.tsx`：`sendEnvelope` 统一入口替换全部 `pds.createEnvelope` 调用点（`grep -c` = 0）；rotation/退群清理/removeMember/addMember 的 commit 路径带 pre-commit wake token 并滚动/重置历史；poller 新增 `getSessionsSnapshot` / `setOnSessionAdvanced`（decrypt 前快照）；
+  - `src/crypto/rotation.ts`：`RotationDeps.createEnvelope` 加 `(envelope, groupId, extraTokens?)` 参数，投递闭包带 pre-commit token。
+- 语义：`wakeToken = mlsExporter(exporterSecret, "DME-wake", groupId, 32B)`，随 epoch 轮换；push 仅加速器，轮询兜底；wake 失败静默（best-effort）。

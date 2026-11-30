@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text, View, TextInput, ScrollView, Switch, Alert } from 'react-native';
+import { Platform, StyleSheet, Text, View, TextInput, ScrollView, Switch, Alert } from 'react-native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import { theme } from './theme';
@@ -109,6 +109,58 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
     await app.setGatewayUrl(DEFAULT_DME_GATEWAY_URL);
     setGatewaySaved(true);
     setTimeout(() => setGatewaySaved(false), 2000);
+  };
+
+  // ---- Web Push（r8）----
+
+  /** iOS 非 PWA 检测：Safari 标签页无 web push，须添加到主屏幕。 */
+  const isIosNonPwa = (): boolean => {
+    if (Platform.OS !== 'web') return false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const standalone = (navigator as { standalone?: boolean }).standalone === true
+      || (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)').matches);
+    return /iPhone|iPad|iPod/.test(ua) && !standalone;
+  };
+
+  const handlePushToggle = async (v: boolean): Promise<void> => {
+    if (v) {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+        Alert.alert('DME', t('settings.pushDenied'));
+        return;
+      }
+      if (isIosNonPwa()) {
+        Alert.alert('DME', t('settings.pushIosPwa'));
+        return;
+      }
+      if (app.pushTransportMode === 'embed') {
+        // 通知权限由 fatesky 宿主管理，这里直接走订阅委托
+      } else if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') {
+          Alert.alert('DME', t('settings.pushDenied'));
+          return;
+        }
+      }
+      try {
+        await app.enablePush();
+      } catch {
+        Alert.alert('DME', t('settings.pushFailed'));
+      }
+    } else {
+      try {
+        await app.disablePush();
+      } catch {
+        Alert.alert('DME', t('settings.pushFailed'));
+      }
+    }
+  };
+
+  const handlePushRetry = async (): Promise<void> => {
+    try {
+      await app.retryVerifyPush();
+    } catch {
+      Alert.alert('DME', t('settings.pushRetryLater'));
+    }
   };
 
   const handleSaveGreeting = async (): Promise<void> => {
@@ -416,6 +468,32 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
             thumbColor="#fff"
           />
         </View>
+
+        {/* Web Push（仅 web；原生不走 web push） */}
+        {Platform.OS === 'web' ? (
+          <View>
+            <View style={styles.switchRow}>
+              <Text style={styles.label}>{t('settings.push')}</Text>
+              <Switch
+                value={app.pushEnabled}
+                onValueChange={(v) => { void handlePushToggle(v); }}
+                trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                thumbColor="#fff"
+              />
+            </View>
+            <Text style={styles.hint}>{t('settings.pushHint')}</Text>
+            {app.pushEnabled && app.pushStatus === 'pending' ? (
+              <View style={styles.rowButtons}>
+                <Button
+                  label={t('settings.pushPending')}
+                  onPress={() => { void handlePushRetry(); }}
+                  variant="secondary"
+                  style={styles.halfButton}
+                />
+              </View>
+            ) : null}
+          </View>
+        ) : null}
 
         <Text style={styles.title}>{t('settings.rotationInterval')}</Text>
         <Text style={styles.hint}>{t('settings.rotationIntervalHint')}</Text>

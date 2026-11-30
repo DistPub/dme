@@ -37,7 +37,7 @@ func main() {
 	}))
 	slog.SetDefault(log)
 
-	srv, err := server.New(cfg.DBPath)
+	srv, err := server.New(cfg.DBPath, cfg)
 	if err != nil {
 		log.Error("failed to init server", "err", err)
 		os.Exit(1)
@@ -46,6 +46,11 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	// Start async push fan-out workers in background (Jetstream consumption
+	// path is untouched — plan S8).
+	srv.StartPush(ctx)
+	defer srv.StopPush()
 
 	// Start Jetstream consumer in background.
 	consumer := jetstream.New(cfg.JetstreamURL, srv.Store(), log)

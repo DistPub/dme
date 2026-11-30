@@ -44,6 +44,8 @@ import { MlsSession } from '../crypto/mls-session';
 import { deliverCommitViaGroupSpace } from './commit-delivery';
 import { clearBackupPassword, getBackupPassword, saveBackupPassword } from '../crypto/password-cache';
 import { maybeRotateGroups, type RotationDeps } from '../crypto/rotation';
+import { WakeSender } from '../push/wake-sender';
+import { deriveWakeToken } from '../crypto/wake-token';
 import type { BackupLockHandle, RotationClaimStore } from '../crypto/rotation-claim';
 import {
   acquireBackupLock,
@@ -392,15 +394,42 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   const sessionRef = useRef<DmeSession | null>(null);
   const pdsRef = useRef<DmePds | null>(null);
   const pollerRef = useRef<DmePoller | null>(null);
+  // r8：Web Push 发送侧（仅发送，无订阅能力；见 AGENTS.md「Web Push 同步记录」）
+  const wakeSenderRef = useRef<WakeSender | null>(null);
+  if (!wakeSenderRef.current) wakeSenderRef.current = new WakeSender();
 
   /** 同步写 state + ref，避免两处不一致。 */
   const putStorage = useCallback((next: DmeStorage | null): void => {
     storageRef.current = next;
     setStorage(next);
+    if (wakeSenderRef.current) {
+      wakeSenderRef.current.init(next);
+      if (!next) wakeSenderRef.current.cancelPending(); // 登出/清号：取消未触发的延迟 wake
+    }
   }, []);
   const putIdentityKeys = useCallback((next: IdentityKeys | null): void => {
     identityKeysRef.current = next;
     setIdentityKeys(next);
+  }, []);
+
+  /**
+   * r8：统一信封发送入口。wakeGroupId 为空（welcome / HPKE / rescue 等无
+   * 共享 session 的路径）→ 直接 createEnvelope 不唤醒；否则成功后延迟 2s
+   * 按目标会话 wakeToken 唤醒 web 端。
+   */
+  const sendEnvelope = useCallback(async (
+    envelope: DmeEnvelope,
+    wakeGroupId?: string,
+    extraTokens?: string[],
+  ): Promise<void> => {
+    const pdsInstance = pdsRef.current;
+    if (!pdsInstance) throw new Error('sendEnvelope: pds not ready');
+    const sender = wakeSenderRef.current;
+    if (sender && wakeGroupId) {
+      await sender.sendEnvelopeWithWake(pdsInstance, pollerRef.current, envelope, wakeGroupId, extraTokens);
+    } else {
+      await pdsInstance.createEnvelope(envelope);
+    }
   }, []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -694,6 +723,22 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       pdsRef.current = newPds;
       setPoller(newPoller);
       pollerRef.current = newPoller;
+      // r8：commit 应用 → wake 历史滚动 / 减员重置（push 发送侧配套）
+      newPoller.setOnSessionAdvanced(function (info) {
+        const sender = wakeSenderRef.current;
+        if (!sender) return;
+        if (info.membersAfter < info.membersBefore) {
+          sender.resetAfterShrink(info.groupId);
+          return;
+        }
+        deriveWakeToken(info.prevExporterSecret, info.groupId)
+          .then(function (prevToken) {
+            sender.onSessionAdvanced(info.groupId, prevToken);
+          })
+          .catch(function (err) {
+            console.warn('[dme:push] wake history roll failed:', err);
+          });
+      });
       setGroups(sessionGroupIds);
       setPendingWelcomes(welcomes);
       setKeyPackagePool(pool);
@@ -1503,7 +1548,17 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         activePoller.addSession(groupId, restored);
       },
       putMlsSession: (groupId, serialized) => activeStorage.putMlsSession(groupId, serialized),
-      createEnvelope: (envelope) => activePds.createEnvelope(envelope),
+      createEnvelope: (envelope, groupId, extra) => {
+        const send = wakeSenderRef.current
+          ? wakeSenderRef.current.sendEnvelopeWithWake(pdsRef.current!, pollerRef.current, envelope, groupId, extra)
+          : pdsRef.current!.createEnvelope(envelope);
+        // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
+        // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
+        return send.then((result) => {
+          if (extra && extra[0]) wakeSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
+          return result;
+        });
+      },
       getIntervalMs: () => activeStorage.getKeyRotationIntervalMs(),
       getLastRotationAt: (groupId) => activeStorage.getLastRotationAt(groupId),
       setLastRotationAt: (groupId, ts) => activeStorage.setLastRotationAt(groupId, ts),
@@ -1767,7 +1822,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         createdAt: new Date().toISOString(),
         messageType: 'welcome',
       };
-      await pds.createEnvelope(envelope);
+      await sendEnvelope(envelope);
 
       setGroups((prev) => (prev.includes(result.groupId) ? prev : [...prev, result.groupId]));
       setChatListVersion((v) => v + 1);
@@ -2126,7 +2181,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       createdAt,
       messageType: 'welcome',
     };
-    await activePds.createEnvelope(envelope);
+    await sendEnvelope(envelope);
 
     await activeStorage.clearRescueInvite(groupId);
     setPendingRescueInvites((prev) => prev.filter((i) => i.groupId !== groupId));
@@ -2220,7 +2275,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await activePds.createEnvelope(envelope);
+    await sendEnvelope(envelope);
 
     // 旧的 PendingWelcome（同会话更早发起、queueId 不同）一并清理，
     // 避免孤儿通道永远留在轮询集合里。⚠️ 必须在 setRescueCallback 覆盖前读。
@@ -2944,6 +2999,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                   if (leafIndex >= 0) {
                     // Phase 1.0：先快照提交前状态，commit 投群 queueId 空间
                     const preCommitState = groupSession.serialize();
+                    // r8：pre-commit wake token（exporterSecret 仍为旧 epoch）
+                    const preCommitWakeToken = await deriveWakeToken(groupSession.getExporterSecret(), left.groupId);
 
                     // 宣言门禁（约定7）：群主执行退群清理 commit 前必须先宣言；
                     // taken/stale 已置 sibling-rotated 提示恢复备份，fail-closed 放弃
@@ -2961,7 +3018,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                         preCommitStateSerialized: preCommitState,
                         groupId: left.groupId,
                         commitMessage,
-                        createEnvelope: (envelope) => pds.createEnvelope(envelope),
+                        createEnvelope: (envelope) =>
+                          sendEnvelope(envelope, left.groupId, [preCommitWakeToken]),
                         groupSeq: seqMeta.seq,
                         parentQueueId: seqMeta.parentQueueId,
                       });
@@ -2970,6 +3028,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                         seqMeta.seq,
                         delivered.queueId,
                       );
+                      // r8：投递成功后全员 K=1（与 client 对齐——投递前重置会让
+                      // 旧 epoch 成员在窗口期内收不到本条 commit 的唤醒）
+                      wakeSenderRef.current?.resetAfterShrink(left.groupId);
 
                       // 备份点：群主执行退群清理 commit，群会话状态推进，
                       // 立即联动备份（其他端恢复后才有含此次移除的新状态）
@@ -3160,7 +3221,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         messageType: 'application',
       };
       try {
-        await pds.createEnvelope(envelope);
+        await sendEnvelope(envelope, groupId);
       } catch (err) {
         // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
         await storage.deleteMessage(groupId, msg.id);
@@ -3281,7 +3342,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       const encResult = await mlsSession.encrypt(manifestBytes);
       await storage.putMlsSession(conversationId, mlsSession.serialize());
       try {
-        await pds.createEnvelope({
+        await sendEnvelope({
           $type: 'dme.queue.envelope',
           queueId: encResult.queueId,
           payload: bytesToBase64url(encResult.ciphertext),
@@ -3289,7 +3350,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           blobCids: upload.blobRefs,
           createdAt: new Date().toISOString(),
           messageType: 'application',
-        });
+        }, conversationId);
       } catch (err) {
         // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
         console.error('finalizeFileMessage: 清单上云失败', err);
@@ -3625,13 +3686,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       const result = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(conversationId, mlsSession.serialize());
 
-      await pds.createEnvelope({
+      await sendEnvelope({
         $type: 'dme.queue.envelope',
         queueId: result.queueId,
         payload: bytesToBase64url(result.ciphertext),
         createdAt: new Date().toISOString(),
         messageType: 'application',
-      });
+      }, conversationId);
 
       setChatListVersion((v) => v + 1);
     },
@@ -3726,7 +3787,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       );
       await storage.putMlsSession(peerDid, mlsSession.serialize());
 
-      await pds.createEnvelope({
+      await sendEnvelope({
         $type: 'dme.queue.envelope',
         queueId: encResult.queueId,
         payload: bytesToBase64url(encResult.ciphertext),
@@ -3740,7 +3801,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                 : {}),
             }
           : {}),
-      });
+      }, peerDid);
       return encResult.queueId;
     },
     [storage, pds, poller],
@@ -3780,13 +3841,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         const encResult = await mlsSession.encrypt(plaintextBytes);
         await storage.putMlsSession(friendDid, mlsSession.serialize());
 
-        await pds.createEnvelope({
+        await sendEnvelope({
           $type: 'dme.queue.envelope',
           queueId: encResult.queueId,
           payload: bytesToBase64url(encResult.ciphertext),
           createdAt: new Date().toISOString(),
           messageType: 'application',
-        });
+        }, friendDid);
 
         const friendHandle = await resolveHandleCached(friendDid);
         await storage.putMessage({
@@ -3901,13 +3962,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           );
           await storage.putMlsSession(invite.inviterDid, mlsSession.serialize());
 
-          await pds.createEnvelope({
+          await sendEnvelope({
             $type: 'dme.queue.envelope',
             queueId: encResult.queueId,
             payload: bytesToBase64url(encResult.ciphertext),
             createdAt: new Date().toISOString(),
             messageType: 'application',
-          });
+          }, invite.inviterDid);
         } catch (err) {
           await releaseClaim();
           throw err;
@@ -3933,13 +3994,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         );
         await storage.putMlsSession(invite.inviterDid, mlsSession.serialize());
 
-        await pds.createEnvelope({
+        await sendEnvelope({
           $type: 'dme.queue.envelope',
           queueId: encResult.queueId,
           payload: bytesToBase64url(encResult.ciphertext),
           createdAt: new Date().toISOString(),
           messageType: 'application',
-        });
+        }, invite.inviterDid);
 
         await storage.updatePendingInviteStatus(inviteId, 'rejected');
         setReceivedGroupInvites((prev) =>
@@ -4192,7 +4253,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       if (claimSeq === null) return;
 
       const newMembers: GroupMember[] = [];
-      const commitsWithTargets: { commitMessage: Uint8Array; preCommitState: string; targetDids: string[] }[] = [];
+      const commitsWithTargets: { commitMessage: Uint8Array; preCommitState: string; preCommitWakeToken: string; targetDids: string[] }[] = [];
       const existingDids = new Set(groupInfo.members.map((m) => m.did));
 
       try {
@@ -4205,6 +4266,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
 
         // Phase 1.0：每个 commit 产生前快照，投递改走群 queueId 空间（见 commit-delivery.ts）
         const preCommitState = mlsSession.serialize();
+        // r8：pre-commit wake token（此时刻 exporterSecret 仍是本条 commit 前的 epoch）
+        const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
         const { welcome, commitMessage } = await mlsSession.addMember(keyPackage);
 
         const welcomeMsg = createGroupWelcome({
@@ -4222,6 +4285,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         commitsWithTargets.push({
           commitMessage,
           preCommitState,
+          preCommitWakeToken,
           targetDids: [...existingDids].filter((d) => d !== session.did),
         });
 
@@ -4235,7 +4299,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
 
       await storage.putMlsSession(groupId, mlsSession.serialize());
 
-      for (const { commitMessage, preCommitState } of commitsWithTargets) {
+      for (const { commitMessage, preCommitState, preCommitWakeToken } of commitsWithTargets) {
         // 谱系账本（group-fork-plan.md 3.1，与 dme-client 同步）：每条 commit
         // 独立预留 seq
         const seqMeta = await storage.reserveGroupCommit(groupId);
@@ -4243,7 +4307,12 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           preCommitStateSerialized: preCommitState,
           groupId,
           commitMessage,
-          createEnvelope: (envelope) => pds.createEnvelope(envelope),
+          // r8：wake 带 pre-commit token；投递成功即滚动 wake 历史
+          createEnvelope: (envelope) =>
+            sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
+              wakeSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
+              return result;
+            }),
           groupSeq: seqMeta.seq,
           parentQueueId: seqMeta.parentQueueId,
         });
@@ -4323,13 +4392,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           new TextEncoder().encode(JSON.stringify(dissolveMsg)),
         );
         await storage.putMlsSession(groupId, groupSession.serialize());
-        await pds.createEnvelope({
+        await sendEnvelope({
           $type: 'dme.queue.envelope',
           queueId: encResult.queueId,
           payload: bytesToBase64url(encResult.ciphertext),
           createdAt: new Date().toISOString(),
           messageType: 'application',
-        });
+        }, groupId);
       }
 
       const dissolvedInfo: GroupInfo = { ...groupInfo, dissolved: true };
@@ -4360,6 +4429,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
 
       // Phase 1.0：先快照「提交前状态」，commit 投群 queueId 空间（见 commit-delivery.ts）
       const preCommitState = mlsSession.serialize();
+      // r8：pre-commit wake token（exporterSecret 仍为旧 epoch）
+      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
 
       // 宣言门禁（约定7）：踢人 commit 前必须先宣言；taken/stale 已置标记
       // 提示恢复备份，fail-closed 静默放弃本次操作
@@ -4387,11 +4458,16 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           preCommitStateSerialized: preCommitState,
           groupId,
           commitMessage,
-          createEnvelope: (envelope) => pds.createEnvelope(envelope),
+          // r8：wake 带 pre-commit token（commit 信封用旧 epoch 加密）
+          createEnvelope: (envelope) =>
+            sendEnvelope(envelope, groupId, [preCommitWakeToken]),
           groupSeq: seqMeta.seq,
           parentQueueId: seqMeta.parentQueueId,
         });
         await storage.appendGroupCommitQueueId(groupId, seqMeta.seq, delivered.queueId);
+        // r8：投递成功后全员 K=1（与 client 对齐——投递前重置会让旧 epoch
+        // 成员在窗口期内收不到本条 commit 的唤醒）
+        wakeSenderRef.current?.resetAfterShrink(groupId);
       } catch (err) {
         // commit/投递失败：从提交前快照回滚内存态与存储态、释放宣言，
         // 绝不让「本地已换代而 commit 未投出」落盘
@@ -4524,13 +4600,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       );
       await storage.putMlsSession(groupId, mlsSession.serialize());
 
-      await pds.createEnvelope({
+      await sendEnvelope({
         $type: 'dme.queue.envelope',
         queueId: encResult.queueId,
         payload: bytesToBase64url(encResult.ciphertext),
         createdAt: new Date().toISOString(),
         messageType: 'application',
-      });
+      }, groupId);
 
       // 本机即权威：清除 forked 标记（不清 sibling-rotated / desynced），
       // 并联动备份（先落盘标记再备份）

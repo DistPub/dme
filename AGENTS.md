@@ -61,6 +61,17 @@ fatesky web 端在 `/messages` 路由 keep-mounted 一个 iframe 嵌入 DME。if
 
 ---
 
+## Web Push：发送方唤醒模型（2026-11-30 r8 落地）
+
+计划与执行稿：`.workbuddy/plan/web-push.md`。**push 仅是加速器，轮询永远兜底；不改信封协议。**
+
+- **模型**：发送方写完 `dme.queue.envelope` 后延迟 2s 调 AppView `wake(tokens)`；`wakeToken = mlsExporter(exporterSecret, "DME-wake", groupId, 32B)` 随 epoch 轮换——唤醒凭证 ⟺ 取信能力对齐（分叉/落后设备自然静默，踢人自动吊销）。发送侧 wake tokens = live 现场派生 ∪ K=2 历史（**本机 commit 不会被本机 poller 解出 → 历史必须在发送侧成功点滚动**）；减员 commit 全员 K=1。
+- **dme-server**：`internal/push`（registry/sender/push）+ 5 端点（vapid/register/verify/unregister/wake）；注册表匿名（token/secret 仅 SHA-256 哈希、无 did/IP、active 无 TTL 仅 pending 10m）；wake 202 后独立 worker 池异步扇出，**Jetstream 消费路径零改动**；滥用防护仅双因子（endpoint 所有权证明，nonce 验证激活），另保留 endpoint host 白名单（SSRF）与 body 上限；VAPID 未配置时端点 503。
+- **dme-client**：`src/push/`（transport standalone/embed/none + registration + sender K=2）、`src/crypto/wake-token.ts`、`public/dme-push-sw.js`（**每个 push 必须 showNotification——iOS 规则，静默推送被吊销订阅**；payload 零消息内容）、设置页开关；`AppContext.sendEnvelope` 统一替换全部 `pds.createEnvelope` 调用点；commit 路径带 pre-commit token 并滚动历史。
+- **嵌入模式**：订阅/退订委托 fatesky（`DME_PUSH_SUBSCRIBE/SUBSCRIPTION/UNSUBSCRIBE/UNSUBSCRIBED/WAKE/SUBSCRIPTION_CHANGED`，显式带 did、`didSet` 引用计数），见 `docs/fatesky-push-requirements.md`；独立 web 用自有 SW；iOS 仅主屏 PWA。
+- **dme-miniapp**：仅发送侧 wake（无订阅能力），见 `dme-miniapp/AGENTS.md §11`。
+- 否决并记录：接收端 queueId 窗口（一次性令牌无法注册）、sealed-sender 路由层（不许为 push 动协议）、TTL 租约、server 端等入库再扇出（queueId↔token 焊死）、接收端拉空重试与 IP/配额类滥用防护（用户裁定）。
+
 ## Web 嵌入模式：存储代管（Storage Delegation）（2026-10-08 落地）
 
 fatesky web 端以 iframe 嵌入 DME 时，iOS Safari ITP 会对第三方 iframe 的 localStorage 分区并在 7 天后清除，导致聊天数据丢失。解决方式：embed 模式下 DME 把 AsyncStorage（web 端底层 = localStorage）的全部读写经 postMessage 委托给 fatesky 的第一方 localStorage（per-DID blob `dme-storage:{did}`）。standalone（独立 web + native）行为完全不变。

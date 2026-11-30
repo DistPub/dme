@@ -29,6 +29,7 @@
 
 import { deliverCommitViaGroupSpace } from '../state/commit-delivery';
 import type { MlsSession } from './mls-session';
+import { deriveWakeToken } from './wake-token';
 import {
   acquireRotationClaim,
   deriveRotationClaimParams,
@@ -51,7 +52,7 @@ export interface RotationDeps {
   /** 回滚内存态：从序列化快照重建会话并重新挂到 poller。 */
   reloadSession(groupId: string, serialized: string): Promise<void>;
   putMlsSession(groupId: string, serialized: string): Promise<void>;
-  createEnvelope(envelope: DmeEnvelope): Promise<unknown>;
+  createEnvelope(envelope: DmeEnvelope, groupId: string, extraTokens?: string[]): Promise<unknown>;
   getIntervalMs(): Promise<number>;
   getLastRotationAt(groupId: string): Promise<number>;
   setLastRotationAt(groupId: string, ts: number): Promise<void>;
@@ -204,6 +205,10 @@ async function rotateSession(groupId: string, deps: RotationDeps): Promise<void>
 
   // 快照提交前状态（wrapper 用旧 epoch 加密，投进群 queueId 空间）
   const preCommitState = session.serialize();
+  // r8：pre-commit 的 wake token 在同一快照点派生（此时尚未 updateOwnLeaf，
+  // exporterSecret 仍是旧 epoch）——commit 信封用旧 epoch 加密，接收端只有
+  // 在旧 epoch 上才能取到，wake 必须带旧 token（web-push 计划 C13）。
+  const preCommitWakeToken = await deriveWakeToken(session.getExporterSecret(), groupId);
   try {
     const { commitMessage } = await session.updateOwnLeaf();
 
@@ -216,7 +221,7 @@ async function rotateSession(groupId: string, deps: RotationDeps): Promise<void>
         preCommitStateSerialized: preCommitState,
         groupId,
         commitMessage,
-        createEnvelope: deps.createEnvelope,
+        createEnvelope: (envelope) => deps.createEnvelope(envelope, groupId, [preCommitWakeToken]),
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });

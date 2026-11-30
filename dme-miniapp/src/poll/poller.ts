@@ -80,6 +80,17 @@ export class DmePoller {
   private polling = false;
   private onMessage: OnMessageCallback | null = null;
   private onWelcome: OnWelcomeCallback | null = null;
+  private onSessionAdvanced: ((info: { groupId: string; prevExporterSecret: Uint8Array; membersBefore: number; membersAfter: number }) => void) | null = null;
+
+  /** 只读会话表快照（r8：push wake 历史滚动用）。 */
+  getSessionsSnapshot(): ReadonlyMap<string, MlsSession> {
+    return this.sessions;
+  }
+
+  /** r8：会话推进回调（commit 应用后触发，decrypt 前快照旧状态）。 */
+  setOnSessionAdvanced(cb: ((info: { groupId: string; prevExporterSecret: Uint8Array; membersBefore: number; membersAfter: number }) => void) | null): void {
+    this.onSessionAdvanced = cb;
+  }
   private onRescue: OnRescueCallback | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
@@ -444,11 +455,27 @@ export class DmePoller {
           }
 
           const ciphertext = base64urlToBytes(env.payload);
+          // r8：decrypt 前快照（commit 推进 exporterSecret/成员数，历史滚动需要旧值）
+          const prevExporterSecret = session.getExporterSecret();
+          const membersBefore = session.getMemberDids().length;
           const result = await session.decrypt(ciphertext);
 
           console.log('DmePoller: decrypt done, plaintext=' + !!result.plaintext + ' isCommit=' + result.isCommit);
 
           await this.storage.markQueueIdProcessed(env.queueId);
+
+          if (result.isCommit && this.onSessionAdvanced) {
+            try {
+              this.onSessionAdvanced({
+                groupId: ctx.groupId,
+                prevExporterSecret: prevExporterSecret,
+                membersBefore: membersBefore,
+                membersAfter: session.getMemberDids().length,
+              });
+            } catch (advErr) {
+              console.error('DmePoller: onSessionAdvanced callback failed:', advErr);
+            }
+          }
 
           if (result.plaintext && this.onMessage) {
             await this.onMessage({

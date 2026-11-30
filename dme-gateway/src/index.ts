@@ -25,6 +25,17 @@ const CORS_HEADERS: Record<string, string> = {
 
 const UPSTREAM_TIMEOUT_MS = 15_000;
 const MAX_CACHEABLE_BYTES = 100 * 1024 * 1024;
+/** push register/verify/unregister/wake body 上限（G1：超限 413 不回源）。 */
+const MAX_PROXY_BODY_BYTES = 64 * 1024;
+
+/** 允许代理的 POST 端点（dme-server push + 批量盲查）。 */
+const PROXY_POST_PATHS = new Set([
+  '/xrpc/dme.batch.get',
+  '/xrpc/dme.push.register',
+  '/xrpc/dme.push.verify',
+  '/xrpc/dme.push.unregister',
+  '/xrpc/dme.push.wake',
+]);
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -42,8 +53,12 @@ export default {
       return getBlob(url, ctx);
     }
 
-    if (url.pathname === '/xrpc/dme.batch.get' && request.method === 'POST') {
-      return proxy(request, env);
+    if (url.pathname === '/xrpc/dme.push.vapid' && request.method === 'GET') {
+      return proxy(request, env, url.pathname);
+    }
+
+    if (PROXY_POST_PATHS.has(url.pathname) && request.method === 'POST') {
+      return proxy(request, env, url.pathname);
     }
 
     return new Response('Not Found', { status: 404, headers: CORS_HEADERS });
@@ -127,14 +142,36 @@ function getTargetServerUrl(request: Request, env: Env): string {
   return env.DME_SERVER_URL;
 }
 
-async function proxy(request: Request, env: Env): Promise<Response> {
-  const body = await request.arrayBuffer();
-  const targetUrl = getTargetServerUrl(request, env) + '/xrpc/dme.batch.get';
+/**
+ * 反向代理到 dme-server 的指定端点。
+ *
+ * body 只读一次（`request.text()`），校验与回源共用同一个字符串（r6/G1）；
+ * 超过 MAX_PROXY_BODY_BYTES 直接 413，不回源。不做任何限速（r7 用户裁定）。
+ */
+async function proxy(request: Request, env: Env, targetPath: string): Promise<Response> {
+  const proxyMethod = request.method; // 透传原方法（review W6：GET vapid 不得转 POST）
+  const contentLength = Number(request.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_PROXY_BODY_BYTES) {
+    return new Response('Payload Too Large', {
+      status: 413,
+      headers: CORS_HEADERS,
+    });
+  }
+
+  const bodyText = await request.text();
+  if (bodyText.length > MAX_PROXY_BODY_BYTES) {
+    return new Response('Payload Too Large', {
+      status: 413,
+      headers: CORS_HEADERS,
+    });
+  }
+
+  const targetUrl = getTargetServerUrl(request, env) + targetPath;
 
   const serverResponse = await fetch(targetUrl, {
-    method: 'POST',
+    method: proxyMethod,
     headers: { 'Content-Type': 'application/json' },
-    body,
+    body: proxyMethod === 'GET' ? undefined : bodyText,
   });
 
   const responseBody = await serverResponse.arrayBuffer();

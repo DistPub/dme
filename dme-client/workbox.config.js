@@ -11,6 +11,7 @@ module.exports = {
     '_expo/static/media/**/*',
     'vmsg.wasm',
     'mp3-recorder-worker.js',
+    'dme-push-sw.js',
   ],
   globIgnores: ['sw.js', 'metadata.json', '_headers'],
   // 运行时请求用绝对路径（如 /fonts/Roboto-Regular.ttf），
@@ -22,4 +23,10 @@ module.exports = {
   skipWaiting: true,
   clientsClaim: true,
   cleanupOutdatedCaches: true,
+  // push 处理脚本（iOS 规则：每条 push 必须 showNotification）。
+  // ver 单一来源：从 public/dme-push-sw.js 顶部 DME_PUSH_SW_VERSION 读取——
+  // 仅改被 importScripts 的文件不会触发 SW 更新，须 bump ver 使 sw.js 内容变化。
+  importScripts: [`/dme-push-sw.js?v=${
+    (require('fs').readFileSync('public/dme-push-sw.js', 'utf8').match(/DME_PUSH_SW_VERSION = (\d+)/) || [])[1] || 1
+  }`],
 };

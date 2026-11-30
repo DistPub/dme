@@ -161,6 +161,9 @@ func (s *Store) Delete(ctx context.Context, queueId string) error {
 	})
 }
 
+// DB exposes the underlying BadgerDB handle (used by the push registry).
+func (s *Store) DB() *badger.DB { return s.db }
+
 // Close closes the underlying database.
 func (s *Store) Close() error {
 	return s.db.Close()

@@ -41,6 +41,15 @@ export const DME_MSG = {
   BLOB_GET: 'DME_BLOB_GET', // DME → fatesky: request bytes {requestId, fileId}
   BLOB_DATA: 'DME_BLOB_DATA', // fatesky → DME: response {requestId, value(base64)|null, mimeType}
   BLOB_REMOVE: 'DME_BLOB_REMOVE', // DME → fatesky: delete a file's bytes {fileId}
+  // Web Push 订阅委托（跨源 iframe 拿不到通知权限，订阅/退订由 fatesky 顶层代持）。
+  // 协议契约与 fatesky src/lib/dme-embed/constants.ts byte-for-byte 同步。
+  // fatesky SW 侧规则：每个 push 必须 showNotification（iOS 规则），payload 零消息内容。
+  PUSH_SUBSCRIBE: 'DME_PUSH_SUBSCRIBE', // DME → fatesky: {did, requestId, vapidPublicKey}
+  PUSH_SUBSCRIPTION: 'DME_PUSH_SUBSCRIPTION', // fatesky → DME: {did, requestId, subscription: PushSubscriptionJSON|null, error?: 'denied'|'unsupported'}
+  PUSH_UNSUBSCRIBE: 'DME_PUSH_UNSUBSCRIBE', // DME → fatesky: {did, requestId, endpoint}
+  PUSH_UNSUBSCRIBED: 'DME_PUSH_UNSUBSCRIBED', // fatesky → DME: {did, requestId}
+  PUSH_WAKE: 'DME_PUSH_WAKE', // fatesky → DME: {...原始 push payload...}（{"t":"w"} 或 {"t":"v","n":<nonce>}）
+  PUSH_SUBSCRIPTION_CHANGED: 'DME_PUSH_SUBSCRIPTION_CHANGED', // fatesky → DME: {subscription: PushSubscriptionJSON|null}（广播，无 requestId）
 } as const;
 
 /** Payload of the inbound `DME_SHARE` message (fatesky → DME). */

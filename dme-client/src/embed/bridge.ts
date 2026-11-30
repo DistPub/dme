@@ -49,6 +49,14 @@ const chatActiveHandlers = new Set<ChatActiveChangeHandler>();
 let blobRequestId = 0;
 const pendingBlobRequests = new Map<number, (value: { value: string; mimeType: string } | null) => void>();
 
+// Pending DME_PUSH_SUBSCRIBE requests awaiting a DME_PUSH_SUBSCRIPTION response.
+let pushRequestId = 0;
+const pendingPushRequests = new Map<number, (sub: { endpoint: string; keys: { p256dh: string; auth: string } } | null) => void>();
+// fatesky → all iframes broadcast（浏览器重签订阅）；DME 每实例一个回调。
+let pushSubscriptionChangedHandler: ((sub: { endpoint: string; keys: { p256dh: string; auth: string } } | null) => void) | null = null;
+// DME_PUSH_WAKE 转发回调（verify/wake 统一入口）。
+let pushWakeHandler: ((payload: Record<string, unknown> | null) => void) | null = null;
+
 const READY_RETRY_MS = 2500;
 const READY_RETRY_MAX = 3;
 
@@ -204,6 +212,52 @@ function handleMessage(event: MessageEvent): void {
         const mimeType = typeof payload?.mimeType === 'string' ? payload.mimeType : '';
         resolver(value ? { value, mimeType } : null);
       }
+    }
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_SUBSCRIPTION) {
+    const payload = data.payload;
+    const reqId = payload?.requestId;
+    if (typeof reqId === 'number') {
+      const resolver = pendingPushRequests.get(reqId);
+      if (resolver) {
+        pendingPushRequests.delete(reqId);
+        const sub = payload?.subscription;
+        resolver(
+          sub && typeof sub.endpoint === 'string' && sub.keys?.p256dh && sub.keys?.auth
+            ? { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } }
+            : null,
+        );
+      }
+    }
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_UNSUBSCRIBED) {
+    // fire-and-forget，无 pending 请求可清理。
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_WAKE) {
+    try {
+      pushWakeHandler?.((data.payload as Record<string, unknown>) ?? null);
+    } catch (err) {
+      console.error('embed push-wake handler failed:', err);
+    }
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_SUBSCRIPTION_CHANGED) {
+    const payload = data.payload;
+    const sub =
+      payload && typeof payload.endpoint === 'string' && payload.keys?.p256dh && payload.keys?.auth
+        ? { endpoint: payload.endpoint, keys: { p256dh: payload.keys.p256dh, auth: payload.keys.auth } }
+        : null;
+    try {
+      pushSubscriptionChangedHandler?.(sub);
+    } catch (err) {
+      console.error('embed push-subscription-changed handler failed:', err);
     }
     return;
   }
@@ -445,6 +499,74 @@ export function sendBlobRemove(fileId: string): void {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Web Push 订阅委托（协议见 protocol.ts PUSH_* 注释）
+// ---------------------------------------------------------------------------
+
+const PUSH_REQUEST_TIMEOUT_MS = 15_000;
+
+/**
+ * 委托 fatesky 订阅 web push。15s 超时返回 null（宿主未实现/无响应）；
+ * 权限被拒/不支持也返回 null（fatesky 在 subscription 字段给 null）。
+ */
+export function requestPushSubscription(
+  did: string,
+  vapidPublicKey: string,
+): Promise<{ endpoint: string; keys: { p256dh: string; auth: string } } | null> {
+  if (!isEmbedContext()) return Promise.resolve(null);
+
+  const requestId = ++pushRequestId;
+  const target = parentOrigin ?? resolveParentTargetOrigin();
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingPushRequests.delete(requestId);
+      resolve(null);
+    }, PUSH_REQUEST_TIMEOUT_MS);
+    pendingPushRequests.set(requestId, (sub) => {
+      clearTimeout(timer);
+      resolve(sub);
+    });
+    window.parent.postMessage(
+      {
+        protocol: DME_EMBED_PROTOCOL,
+        type: DME_MSG.PUSH_SUBSCRIBE,
+        payload: { did, requestId, vapidPublicKey },
+      },
+      target,
+    );
+  });
+}
+
+/** 委托 fatesky 退订（fatesky 侧按 did 引用计数，空集才真正 unsubscribe）。 */
+export function sendPushUnsubscribe(did: string, endpoint: string): void {
+  if (!isEmbedContext()) return;
+
+  const requestId = ++pushRequestId;
+  const target = parentOrigin ?? resolveParentTargetOrigin();
+
+  window.parent.postMessage(
+    {
+      protocol: DME_EMBED_PROTOCOL,
+      type: DME_MSG.PUSH_UNSUBSCRIBE,
+      payload: { did, requestId, endpoint },
+    },
+    target,
+  );
+}
+
+/** 注册 DME_PUSH_WAKE 转发回调（verify/wake 统一入口）。替换式。 */
+export function onPushWake(handler: ((payload: Record<string, unknown> | null) => void) | null): void {
+  pushWakeHandler = handler;
+}
+
+/** 注册 DME_PUSH_SUBSCRIPTION_CHANGED 广播回调。替换式。 */
+export function onPushSubscriptionChanged(
+  handler: ((sub: { endpoint: string; keys: { p256dh: string; auth: string } } | null) => void) | null,
+): void {
+  pushSubscriptionChangedHandler = handler;
+}
+
 /**
  * Tear down the bridge: remove the message listener and reset all state.
  */
@@ -468,6 +590,11 @@ export function stop(): void {
   // Reject any in-flight blob requests so callers do not hang on teardown.
   for (const resolver of pendingBlobRequests.values()) resolver(null);
   pendingBlobRequests.clear();
+  // Reject any in-flight push subscription requests as well.
+  for (const resolver of pendingPushRequests.values()) resolver(null);
+  pendingPushRequests.clear();
+  pushWakeHandler = null;
+  pushSubscriptionChangedHandler = null;
   if (pendingTokenTimer !== null) {
     clearTimeout(pendingTokenTimer);
     pendingTokenTimer = null;

@@ -203,7 +203,14 @@ type RegisterRequest struct {
 	RegistrationSecret string   `json:"registrationSecret,omitempty"`
 	Tokens             []string `json:"tokens"`
 	Endpoint           string   `json:"endpoint"`
-	Keys               struct {
+	// PreviousEndpoint（r8.2，可选）：iOS Safari 每次启动都会轮换 push 订阅
+	// （endpoint/keys 变化并触发 pushsubscriptionchange）。客户端携带服务端
+	// 当前登记的旧 endpoint + secret 即可证明「同一注册所有权」——secret 是
+	// 所有权凭证，旧 endpoint 是已验证事实，新 endpoint 直接接管（keys 只是
+	// 订阅加密公钥，错误只会导致推送解不开，无安全影响）。不传或不匹配仍走
+	// DemoteToPending 双因子验证（向后兼容旧客户端）。
+	PreviousEndpoint string `json:"previousEndpoint,omitempty"`
+	Keys             struct {
 		P256dh string `json:"p256dh"`
 		Auth   string `json:"auth"`
 	} `json:"keys"`
@@ -264,7 +271,17 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			}
 			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
 		}
-		// endpoint/keys 变化 → 重新走所有权证明（新 nonce + 验证 push）
+		// r8.2 订阅轮换：secret 匹配 + 旧 endpoint 与服务端登记一致 → 直接
+		// 接管新 endpoint/keys，保持 active、不重发验证 push（否则 iOS PWA
+		// 每次启动都会弹「推送已开启」验证通知）。
+		if req.PreviousEndpoint != "" && req.PreviousEndpoint == reg.Endpoint {
+			updated, uErr := s.registry.RotateSubscription(req.RegistrationSecret, req.Tokens, req.Endpoint, keys)
+			if uErr != nil {
+				return nil, fmt.Errorf("rotate subscription: %w", uErr)
+			}
+			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
+		}
+		// endpoint/keys 变化且未携带有效的旧 endpoint → 重新走所有权证明（新 nonce + 验证 push）
 		oldTokenHashes := append([]string(nil), reg.TokenHashes...)
 		reg.Endpoint = req.Endpoint
 		reg.Keys = keys

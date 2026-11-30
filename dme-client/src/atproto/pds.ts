@@ -172,12 +172,15 @@ export class DmePds {
   /**
    * 注册 push（全量 PUT 语义）。
    * 无 registrationSecret → pending（响应含新 secret，状态 "pending"）；
-   * 有 secret 且激活 → 200 "active"；endpoint/keys 变化 → 重新 pending。
+   * 有 secret 且激活 → 200 "active"；endpoint/keys 变化 → 重新 pending，
+   * 但带 previousEndpoint（服务端当前登记的旧 endpoint，r8.2 订阅轮换）
+   * 且匹配时服务端直接接管新 endpoint/keys 保持 active，不重发验证。
    */
   async registerPush(req: {
     registrationSecret?: string;
     tokens: string[];
     endpoint: string;
+    previousEndpoint?: string;
     keys: { p256dh: string; auth: string };
   }): Promise<{ status: number; data: { registrationSecret?: string; status: string } }> {
     return this.pushPost('/xrpc/dme.push.register', req);

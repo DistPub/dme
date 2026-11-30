@@ -22,6 +22,13 @@ const KEY_ENABLED = 'push:enabled';
 const KEY_STATUS = 'push:status';
 const KEY_SECRET = 'push:registrationSecret';
 const KEY_SUBSCRIPTION = 'push:subscription';
+/**
+ * r8.2 订阅轮换：pushsubscriptionchange 时暂存的旧 endpoint。PUT 时随
+ * secret 一起携带——服务端确认旧 endpoint 与登记一致即直接接管新订阅，
+ * 不重发 verify push（否则 iOS PWA 每次启动都弹「推送已开启」）。
+ * 与 secret 同等敏感度：不进身份备份，logout clear() / disable() 随之清理。
+ */
+const KEY_PREV_ENDPOINT = 'push:previousEndpoint';
 
 const SYNC_DEBOUNCE_MS = 2_000;
 /** pending 下自动重 PUT：每回合 ≤2 次、间隔 ≥30s（服务端验证重发有限速语义）。 */
@@ -127,6 +134,7 @@ export class PushRegistrationManager {
     }
     await this.storage.deleteRaw(KEY_SECRET);
     await this.storage.deleteRaw(KEY_SUBSCRIPTION);
+    await this.storage.deleteRaw(KEY_PREV_ENDPOINT);
     await this.setStatus(null);
     this.lastSyncedTokens = null;
     this.pendingRetryCount = 0;
@@ -241,11 +249,14 @@ export class PushRegistrationManager {
       }
 
       // 2. 全量 PUT 注册（带 secret 或首次无 secret）。
+      // r8.2：携带暂存的旧 endpoint（订阅轮换场景），服务端匹配即免重验。
       const secret = await this.storage.getRaw(KEY_SECRET);
+      const previousEndpoint = await this.storage.getRaw(KEY_PREV_ENDPOINT) ?? undefined;
       const { status: httpStatus, data } = await this.pds.registerPush({
         registrationSecret: secret ?? undefined,
         tokens,
         endpoint: sub.endpoint,
+        previousEndpoint,
         keys: sub.keys,
       });
 
@@ -254,6 +265,7 @@ export class PushRegistrationManager {
         // r8（review medium7）：直接走 syncInner 绕过 syncing 守卫，
         // 否则重注册会被自己吞掉、只能等下一次外部触发。
         await this.storage.deleteRaw(KEY_SECRET);
+        await this.storage.deleteRaw(KEY_PREV_ENDPOINT);
         await this.setStatus(null);
         this.lastSyncedTokens = null;
         await this.syncInner(true);
@@ -271,6 +283,9 @@ export class PushRegistrationManager {
         console.warn('[dme:push] register failed:', httpStatus, data);
         return;
       }
+      // r8.2：PUT 成功即视为旧 endpoint 已消费（服务端接管新订阅，或已按
+      // 新 endpoint 重新登记），清理暂存避免后续 PUT 反复携带陈旧值。
+      await this.storage.deleteRaw(KEY_PREV_ENDPOINT);
 
       if (data.registrationSecret && data.registrationSecret !== secret) {
         await this.storage.putRaw(KEY_SECRET, data.registrationSecret);
@@ -335,8 +350,22 @@ export class PushRegistrationManager {
    * 浏览器重签订阅（pushsubscriptionchange 广播 / SUBSCRIPTION_CHANGED）：
    * 清本地订阅与状态（secret 保留——服务端注册仍有效，PUT 会走 S5(c)
    * 重新 pending + 新 nonce），随后 sync() 走重新订阅/注册。
+   * r8.2：暂存旧 endpoint 供下一次 PUT 携带——secret + 已验证旧 endpoint
+   * 即可让服务端直接接管新订阅（iOS Safari 每次启动轮换订阅，不暂存的话
+   * 每次启动都会触发 verify push →「推送已开启」通知）。
    */
   async handleSubscriptionReset(): Promise<void> {
+    const subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
+    if (subRaw) {
+      try {
+        const sub = JSON.parse(subRaw) as PushSubscriptionPayload;
+        if (sub.endpoint) {
+          await this.storage.putRaw(KEY_PREV_ENDPOINT, sub.endpoint);
+        }
+      } catch {
+        // 订阅缓存畸形，跳过暂存（服务端会走重验证兜底）
+      }
+    }
     await this.storage.deleteRaw(KEY_SUBSCRIPTION);
     await this.setStatus(null);
     this.lastSyncedTokens = null;

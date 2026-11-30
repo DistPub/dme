@@ -380,6 +380,78 @@ func (r *Registry) ReplaceTokens(secretRaw string, tokensRaw []string) (*Registr
 	return updated, err
 }
 
+// RotateSubscription implements r8.2 subscription rotation (S5(b) variant):
+// active registration, secret already matched, PreviousEndpoint equals the
+// registered endpoint — the client re-proves registration ownership by
+// replaying a verified state, so the new endpoint/keys are adopted without
+// re-verification. Single transaction: swap the endpoint index, replace
+// token indexes, rewrite the row (still active, no TTL).
+func (r *Registry) RotateSubscription(secretRaw string, tokensRaw []string, newEndpoint string, keys webpush.Keys) (*Registration, error) {
+	var updated *Registration
+	err := r.updateWithRetry(func(txn *badger.Txn) error {
+		item, err := txn.Get(secKey(secretHash(secretRaw)))
+		if err != nil {
+			return err
+		}
+		var regID string
+		if err := item.Value(func(val []byte) error {
+			regID = string(val)
+			return nil
+		}); err != nil {
+			return err
+		}
+		reg, err := r.getReg(txn, regID)
+		if err != nil {
+			return err
+		}
+		if reg.Status != StatusActive {
+			return fmt.Errorf("rotate: registration %s not active", shortID(reg.RegID))
+		}
+		oldEndpoint := reg.Endpoint
+		// 旧 token 索引清理：与 ReplaceTokens 同样的差集逻辑。
+		newSet := make(map[string]bool, len(tokensRaw))
+		var newHashes []string
+		for _, t := range tokensRaw {
+			h := tokenHash(t)
+			newSet[h] = true
+			newHashes = append(newHashes, h)
+		}
+		for _, old := range reg.TokenHashes {
+			if !newSet[old] {
+				if err := removeIndex(txn, tokKey(old), reg.RegID); err != nil {
+					return err
+				}
+			}
+		}
+		if oldEndpoint != newEndpoint {
+			if err := removeIndex(txn, epKey(sha256Hex(oldEndpoint)), reg.RegID); err != nil {
+				return err
+			}
+		}
+		reg.Endpoint = newEndpoint
+		reg.Keys = keys
+		reg.TokenHashes = newHashes
+		data, jErr := json.Marshal(reg)
+		if jErr != nil {
+			return jErr
+		}
+		if err := txn.Set(regKey(reg.RegID), data); err != nil {
+			return err
+		}
+		for _, h := range newHashes {
+			if err := upsertIndex(txn, tokKey(h), reg.RegID, 0); err != nil {
+				return err
+			}
+		}
+		if err := upsertIndex(txn, epKey(sha256Hex(newEndpoint)), reg.RegID, 0); err != nil {
+			return err
+		}
+		updated = reg
+		return nil
+	})
+	return updated, err
+}
+
 // DemoteToPending implements S5(c)/(d): endpoint/keys changed or a pending
 // row was updated. oldTokenHashes 是变更前的 token 哈希（调用方在改
 // reg.TokenHashes 之前快照），用于清理被替换的 tok 索引。生成新 nonce

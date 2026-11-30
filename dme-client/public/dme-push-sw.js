@@ -9,7 +9,42 @@
  * 吊销订阅。payload 不含任何消息内容，通知文案是本地通用文本。
  */
 
-const DME_PUSH_SW_VERSION = 1;
+const DME_PUSH_SW_VERSION = 2;
+
+// r8.5：verify nonce 落 IndexedDB（SW 与页面同源共享）——iOS PWA 冷启动慢，
+// verify push 可能先于页面就绪到达，postMessage 发给未挂监听器的 client 会
+// 静默丢失，nonce 无人处理 → 注册永远 pending → 每次打开都重发 verify（弹
+// 「推送已开启」）。SW 先落 IDB，页面装配后主动取出 verify，nonce 不再丢。
+// localStorage 在 SW 上下文不可用，必须 IndexedDB；全程 try/catch 兜底。
+function dmeIdbStoreNonce(nonce) {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open('dme-push-verify', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('nonces')) {
+          db.createObjectStore('nonces');
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const tx = db.transaction('nonces', 'readwrite');
+          tx.objectStore('nonces').put(nonce, 'latest');
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => { db.close(); resolve(); };
+          tx.onabort = () => { db.close(); resolve(); };
+        } catch (err) {
+          try { db.close(); } catch (e) {}
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+    } catch (err) {
+      resolve(); // IDB 不可用：退化回仅靠 postMessage 的旧行为
+    }
+  });
+}
 
 self.addEventListener('push', (event) => {
   // ⚠️ iOS 规则：无论 payload 是否可解析，都必须 showNotification——
@@ -37,6 +72,10 @@ self.addEventListener('push', (event) => {
         tag: isVerify ? 'dme-verify' : 'dme-wake',
         renotify: false,
       });
+      // verify：先落 IDB 再转发页面（r8.5 nonce 不丢）
+      if (isVerify && data && typeof data.n === 'string' && data.n) {
+        await dmeIdbStoreNonce(data.n);
+      }
       // 同时转发给所有页面客户端，让 DME 立即 pollOnce / 处理 verify nonce。
       // 畸形 payload 也原样转发（页面侧按 t 分发，无 t 则只 poll）。
       const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });

@@ -263,10 +263,15 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 		// raw secret/nonce 只在此处出现一次：secret 给客户端、nonce 进验证 push；
 		// 落盘的只有它们的 SHA-256（registry.go at-rest invariant）。
 		s.enqueueVerify(reg, nonceRaw)
+		// r8.5：register 此前全分支零日志——线上排障时无从判断客户端每次
+		// 打开走的是哪个分支（review r8.4 实测教训）。只记分支与 regId，
+		// 不记任何明文 secret/nonce/token/完整 endpoint。
+		s.log.Info("push register", "op", "register", "outcome", "created_pending", "regId", shortID(reg.RegID), "tokens", len(req.Tokens))
 		return map[string]any{"registrationSecret": secretRaw, "status": string(StatusPending)}, nil
 	}
 	reg, err := s.registry.FindBySecret(req.RegistrationSecret)
 	if errors.Is(err, badger.ErrKeyNotFound) {
+		s.log.Info("push register", "op", "register", "outcome", "secret_not_found")
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -279,6 +284,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			if uErr != nil {
 				return nil, fmt.Errorf("replace tokens: %w", uErr)
 			}
+			s.log.Info("push register", "op", "register", "outcome", "replace_tokens", "regId", shortID(updated.RegID), "tokens", len(req.Tokens))
 			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
 		}
 		// r8.2 订阅轮换：secret 匹配 + 旧 endpoint 与服务端登记一致 → 直接
@@ -289,6 +295,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			if uErr != nil {
 				return nil, fmt.Errorf("rotate subscription: %w", uErr)
 			}
+			s.log.Info("push register", "op", "register", "outcome", "rotated_active", "regId", shortID(updated.RegID), "tokens", len(req.Tokens))
 			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
 		}
 		// endpoint/keys 变化且未携带有效的旧 endpoint → 重新走所有权证明（新 nonce + 验证 push）
@@ -301,6 +308,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			return nil, fmt.Errorf("demote to pending: %w", dErr)
 		}
 		s.enqueueVerify(reg, nonceRaw)
+		s.log.Info("push register", "op", "register", "outcome", "demoted_pending", "regId", shortID(reg.RegID), "tokens", len(req.Tokens))
 		return map[string]any{"status": string(StatusPending)}, nil
 	case StatusGone:
 		// r8.4：410 标记死亡的注册。secret 持有者带 previousEndpoint（即本
@@ -313,6 +321,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			if uErr != nil {
 				return nil, fmt.Errorf("rotate gone subscription: %w", uErr)
 			}
+			s.log.Info("push register", "op", "register", "outcome", "revived_active", "regId", shortID(updated.RegID), "tokens", len(req.Tokens))
 			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
 		}
 		// 未携带/不匹配 previousEndpoint → 重新走所有权证明（含新 endpoint
@@ -326,6 +335,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			return nil, fmt.Errorf("update gone: %w", dErr)
 		}
 		s.enqueueVerify(reg, nonceRaw)
+		s.log.Info("push register", "op", "register", "outcome", "gone_demoted_pending", "regId", shortID(reg.RegID), "tokens", len(req.Tokens))
 		return map[string]any{"status": string(StatusPending)}, nil
 	default: // pending：更新 tokens 并重发验证（nonce 重新生成，旧 nonce 索引随 TTL 失效）
 		oldTokenHashes := append([]string(nil), reg.TokenHashes...)
@@ -335,6 +345,7 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 			return nil, fmt.Errorf("update pending: %w", dErr)
 		}
 		s.enqueueVerify(reg, nonceRaw)
+		s.log.Info("push register", "op", "register", "outcome", "pending_reverify", "regId", shortID(reg.RegID), "tokens", len(req.Tokens))
 		return map[string]any{"status": string(StatusPending)}, nil
 	}
 }

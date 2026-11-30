@@ -550,6 +550,10 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     });
     void refreshPushState();
     void manager.sync();
+    // r8.5：装配完成后立即取出 SW 存下的 verify nonce——iOS PWA 冷启动时
+    // verify push 可能先于页面就绪到达，postMessage 丢失导致 nonce 无人
+    // 处理、注册永远 pending（每次打开都重发 verify 弹「推送已开启」）。
+    void manager.verifyStoredNonce();
     const onVisible = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         manager.sync();

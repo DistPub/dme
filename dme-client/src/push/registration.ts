@@ -17,6 +17,7 @@ import type { DmePds } from '../atproto/pds';
 import type { DmePoller } from '../poll/poller';
 import type { PushTransport, PushSubscriptionPayload } from './transport';
 import { deriveWakeToken } from '../crypto/wake-token';
+import { takeVerifyNonce } from './verify-nonce-cache';
 
 const KEY_ENABLED = 'push:enabled';
 const KEY_STATUS = 'push:status';
@@ -346,6 +347,20 @@ export class PushRegistrationManager {
   // ------------------------------------------------------------------
   // verify push 处理
   // ------------------------------------------------------------------
+
+  /**
+   * r8.5：页面装配后调用——取出 SW 在 verify push 到达时存入 IndexedDB 的
+   * nonce（postMessage 可能在页面就绪前丢失，iOS PWA 冷启动尤其常见）并
+   * 走 verify。nonce 一次性：无论成败都已被 takeVerifyNonce 删除，不会重复。
+   * 若 nonce 已被本次会话的 postMessage 路径消费过，verify 会 404——
+   * handleVerifyPush 只 warn 不改状态，无害。
+   */
+  async verifyStoredNonce(): Promise<void> {
+    const nonce = await takeVerifyNonce();
+    if (nonce) {
+      await this.handleVerifyPush(nonce);
+    }
+  }
 
   /**
    * 处理 verify push（{"t":"v","n":nonce}）。任何失败只 warn、不改状态——

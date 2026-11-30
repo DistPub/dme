@@ -37,7 +37,7 @@ func main() {
 	}))
 	slog.SetDefault(log)
 
-	srv, err := server.New(cfg.DBPath, cfg)
+	srv, err := server.New(cfg.DBPath, cfg, version)
 	if err != nil {
 		log.Error("failed to init server", "err", err)
 		os.Exit(1)
@@ -70,7 +70,7 @@ func main() {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		log.Info("DME AppView listening", "config", cfg.String())
+		log.Info("DME AppView listening", "version", version, "config", cfg.String())
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}

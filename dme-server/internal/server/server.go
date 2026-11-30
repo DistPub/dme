@@ -25,13 +25,14 @@ import (
 
 // Server holds the store, push service and HTTP handler.
 type Server struct {
-	store *store.Store
-	push  *push.Service
-	log   *slog.Logger
+	store   *store.Store
+	push    *push.Service
+	log     *slog.Logger
+	version string
 }
 
 // New creates a Server with a BadgerDB-backed store and push service.
-func New(dbPath string, cfg config.Config) (*Server, error) {
+func New(dbPath string, cfg config.Config, version string) (*Server, error) {
 	st, err := store.New(dbPath, nil)
 	if err != nil {
 		return nil, err
@@ -45,9 +46,10 @@ func New(dbPath string, cfg config.Config) (*Server, error) {
 		Workers:         cfg.PushWorkers,
 	}
 	return &Server{
-		store: st,
-		push:  push.NewService(st.DB(), pushCfg, slog.Default()),
-		log:   slog.Default(),
+		store:   st,
+		push:    push.NewService(st.DB(), pushCfg, slog.Default()),
+		log:     slog.Default(),
+		version: version,
 	}, nil
 }
 
@@ -149,7 +151,10 @@ func (s *Server) handlePushVapid(w http.ResponseWriter, _ *http.Request) {
 		s.pushDisabled(w)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]string{"publicKey": s.push.VAPIDPublicKey()})
+	s.writeJSON(w, http.StatusOK, map[string]string{
+		"publicKey":     s.push.VAPIDPublicKey(),
+		"serverVersion": s.version,
+	})
 }
 
 func (s *Server) handlePushRegister(w http.ResponseWriter, r *http.Request) {

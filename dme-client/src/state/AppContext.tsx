@@ -496,11 +496,16 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     poller.setOnSessionAdvanced((info) => {
       if (info.membersAfter < info.membersBefore) {
         sender.resetAfterShrink(info.groupId);
-        return;
+      } else {
+        deriveWakeToken(info.prevExporterSecret, info.groupId)
+          .then((prevToken) => sender.onSessionAdvanced(info.groupId, prevToken))
+          .catch((err) => console.warn('[dme:push] wake history roll failed:', err));
       }
-      deriveWakeToken(info.prevExporterSecret, info.groupId)
-        .then((prevToken) => sender.onSessionAdvanced(info.groupId, prevToken))
-        .catch((err) => console.warn('[dme:push] wake history roll failed:', err));
+      // r8.1：本机应用 commit（含接收他人的 commit）同样推进了 epoch——
+      // 注册表里的 token 必须刷新，否则后续 wake 的新/旧 token 都匹配不到
+      // 本设备的注册（接收侧 token 漂移 → 收到消息无 push 通知）。
+      // sync 有 2s debounce + token 集合比对，幂等无害。
+      pushManagerRef.current?.sync();
     });
     return () => { poller.setOnSessionAdvanced(null); };
   }, [poller]);

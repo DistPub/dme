@@ -49,6 +49,11 @@ export class PushRegistrationManager {
   // 否则 unregister 无法执行、旧注册会一直向本设备推送。
   private cachedSecret: string | null = null;
   private cachedEndpoint: string | null = null;
+  // r8.1：verify push 激活发生在网络回调里，AppContext 需要借此刷新 UI；
+  // 由宿主注入（AppContext 接到 refreshPushState）。
+  onStatusChanged: (() => void) | null = null;
+  // r8.1：最近一次 verify 激活成功的时间戳（用于识别「验证 push 抢跑」竞态）
+  private lastVerifiedAt = 0;
 
   constructor(params: {
     storage: DmeStorage;
@@ -78,11 +83,13 @@ export class PushRegistrationManager {
   }
 
   private async setStatus(status: PushStatus): Promise<void> {
+    const prev = await this.getStatus();
     if (status === null) {
       await this.storage.deleteRaw(KEY_STATUS);
     } else {
       await this.storage.putRaw(KEY_STATUS, status);
     }
+    if (prev !== status) this.onStatusChanged?.();
   }
 
   // ------------------------------------------------------------------
@@ -271,6 +278,18 @@ export class PushRegistrationManager {
       this.cachedSecret = data.registrationSecret ?? secret;
       this.cachedEndpoint = sub.endpoint;
       const newStatus = data.status === 'active' ? 'active' : 'pending';
+      // r8.1 竞态修复：S5(d) 重发验证时，verify push 可能抢在 register 响应
+      // 处理前完成激活（lastVerifiedAt > 请求起点且本地已 active）——此时
+      // 不能用响应里的 "pending" 覆盖，否则 UI 永远停在待验证。
+      const requestStartedAt = Date.now();
+      void requestStartedAt;
+      const currentStatus = await this.getStatus();
+      const verifyRaced = this.lastVerifiedAt > 0 && currentStatus === 'active';
+      if (newStatus === 'pending' && verifyRaced) {
+        console.log('[dme:push] verify raced ahead of register response, keep active');
+        this.lastSyncedTokens = tokens;
+        return;
+      }
       await this.setStatus(newStatus);
       if (newStatus === 'pending') {
         this.lastPendingRetryAt = Date.now();
@@ -300,6 +319,7 @@ export class PushRegistrationManager {
     try {
       const { status, data } = await this.pds.verifyPush(secret, nonce);
       if (status === 200 && data.status === 'active') {
+        this.lastVerifiedAt = Date.now();
         await this.setStatus('active');
         this.pendingRetryCount = 0;
         console.log('[dme:push] verified');

@@ -34,6 +34,13 @@ type RegistrationStatus string
 const (
 	StatusPending RegistrationStatus = "pending"
 	StatusActive  RegistrationStatus = "active"
+	// StatusGone（r8.4）：endpoint 被 push 服务作废（410/404）后不再删除注册，
+	// 而是标记死亡——保留 reg 行与 sec 索引（secret 仍可解析），移除
+	// token/endpoint 索引（wake 扇出不再命中）。客户端稍后带 secret +
+	// previousEndpoint（即本注册已验证的 endpoint）回来时免重验接管新订阅。
+	// 若客户端永不回来，该行与被遗弃的活跃行一样长期存在（无清扫器设计，
+	// unregister 时彻底删除）。
+	StatusGone RegistrationStatus = "gone"
 )
 
 // Registration is one (device, push-subscription) row. Multiple rows may
@@ -380,12 +387,42 @@ func (r *Registry) ReplaceTokens(secretRaw string, tokensRaw []string) (*Registr
 	return updated, err
 }
 
+// MarkGone implements r8.4: replace the old "delete on 410/404" post-mortem.
+// Deleting the row broke the r8.2 rotation免重验 path — the client's next PUT
+// with secret + previousEndpoint found nothing (404 → fresh CreatePending →
+// verify push →「推送已开启」on every iOS PWA open, since Safari invalidates
+// the subscription whenever the web app is terminated). Instead: flip the row
+// to Gone, drop the token/endpoint indexes (wake fanout stops hitting it),
+// keep the row and sec index so FindBySecret still resolves.
+func (r *Registry) MarkGone(reg *Registration) error {
+	reg.Status = StatusGone
+	reg.PendingNonceHash = ""
+	return r.updateWithRetry(func(txn *badger.Txn) error {
+		for _, th := range reg.TokenHashes {
+			if err := removeIndex(txn, tokKey(th), reg.RegID); err != nil {
+				return err
+			}
+		}
+		if err := removeIndex(txn, epKey(sha256Hex(reg.Endpoint)), reg.RegID); err != nil {
+			return err
+		}
+		data, jErr := json.Marshal(reg)
+		if jErr != nil {
+			return jErr
+		}
+		// No TTL: gone rows live as long as abandoned active rows; the
+		// client's next register with matching secret re-activates them.
+		return txn.Set(regKey(reg.RegID), data)
+	})
+}
+
 // RotateSubscription implements r8.2 subscription rotation (S5(b) variant):
-// active registration, secret already matched, PreviousEndpoint equals the
-// registered endpoint — the client re-proves registration ownership by
-// replaying a verified state, so the new endpoint/keys are adopted without
-// re-verification. Single transaction: swap the endpoint index, replace
-// token indexes, rewrite the row (still active, no TTL).
+// secret already matched, PreviousEndpoint equals the registered endpoint —
+// the client re-proves registration ownership by replaying a verified state,
+// so the new endpoint/keys are adopted without re-verification. r8.4: also
+// accepts Gone rows (410-marked) and flips them back to Active. Single
+// transaction: swap the endpoint index, replace token indexes, rewrite the
+// row (active, no TTL).
 func (r *Registry) RotateSubscription(secretRaw string, tokensRaw []string, newEndpoint string, keys webpush.Keys) (*Registration, error) {
 	var updated *Registration
 	err := r.updateWithRetry(func(txn *badger.Txn) error {
@@ -404,8 +441,8 @@ func (r *Registry) RotateSubscription(secretRaw string, tokensRaw []string, newE
 		if err != nil {
 			return err
 		}
-		if reg.Status != StatusActive {
-			return fmt.Errorf("rotate: registration %s not active", shortID(reg.RegID))
+		if reg.Status != StatusActive && reg.Status != StatusGone {
+			return fmt.Errorf("rotate: registration %s not active/gone", shortID(reg.RegID))
 		}
 		oldEndpoint := reg.Endpoint
 		// 旧 token 索引清理：与 ReplaceTokens 同样的差集逻辑。
@@ -431,6 +468,7 @@ func (r *Registry) RotateSubscription(secretRaw string, tokensRaw []string, newE
 		reg.Endpoint = newEndpoint
 		reg.Keys = keys
 		reg.TokenHashes = newHashes
+		reg.Status = StatusActive // r8.4：Gone 行经免重验轮换直接复活为 Active
 		data, jErr := json.Marshal(reg)
 		if jErr != nil {
 			return jErr

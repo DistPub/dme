@@ -182,6 +182,16 @@ func (s *Service) deliver(j job) {
 		return
 	}
 	if errors.Is(err, ErrGone) {
+		// r8.4：活跃注册被 push 服务判死 → 标记 Gone（保留行与 sec 索引），
+		// 客户端下次带 secret + previousEndpoint 回来免重验复活；pending 注册
+		// 尚未验证过，照旧删除（其 TTL 也会兜底）。
+		if j.reg.Status == StatusActive {
+			if gErr := s.registry.MarkGone(j.reg); gErr != nil {
+				s.log.Warn("wake: failed to mark gone registration", "regId", shortID(j.reg.RegID), "err", gErr)
+			}
+			s.log.Info("push gone (marked)", "op", op, "regId", shortID(j.reg.RegID))
+			return
+		}
 		if dErr := s.registry.DeleteByRegID(j.reg.RegID); dErr != nil {
 			s.log.Warn("wake: failed to delete gone registration", "regId", shortID(j.reg.RegID), "err", dErr)
 		}
@@ -289,6 +299,31 @@ func (s *Service) Register(req *RegisterRequest) (map[string]any, error) {
 		nonceRaw, dErr := s.registry.DemoteToPending(reg, oldTokenHashes, s.pendingTTL)
 		if dErr != nil {
 			return nil, fmt.Errorf("demote to pending: %w", dErr)
+		}
+		s.enqueueVerify(reg, nonceRaw)
+		return map[string]any{"status": string(StatusPending)}, nil
+	case StatusGone:
+		// r8.4：410 标记死亡的注册。secret 持有者带 previousEndpoint（即本
+		// 注册已验证过的 endpoint）回来 → 免重验接管新订阅，直接复活为
+		// active。断掉「Safari 终止 PWA 时作废订阅 → wake 410 删注册 →
+		// 客户端 PUT 404 → 无 secret 重注册 → 必发 verify → 每次打开 PWA
+		// 弹『推送已开启』」死循环（r8.2 的免重验在删除后无从匹配）。
+		if req.PreviousEndpoint != "" && req.PreviousEndpoint == reg.Endpoint && req.Endpoint != reg.Endpoint {
+			updated, uErr := s.registry.RotateSubscription(req.RegistrationSecret, req.Tokens, req.Endpoint, keys)
+			if uErr != nil {
+				return nil, fmt.Errorf("rotate gone subscription: %w", uErr)
+			}
+			return map[string]any{"status": string(StatusActive), "regId": shortID(updated.RegID)}, nil
+		}
+		// 未携带/不匹配 previousEndpoint → 重新走所有权证明（含新 endpoint
+		// 与旧 endpoint 相同的退化情况：endpoint 刚被 push 服务判死，照常重验）
+		oldTokenHashes := append([]string(nil), reg.TokenHashes...)
+		reg.Endpoint = req.Endpoint
+		reg.Keys = keys
+		reg.TokenHashes = hashTokens(req.Tokens)
+		nonceRaw, dErr := s.registry.DemoteToPending(reg, oldTokenHashes, s.pendingTTL)
+		if dErr != nil {
+			return nil, fmt.Errorf("update gone: %w", dErr)
 		}
 		s.enqueueVerify(reg, nonceRaw)
 		return map[string]any{"status": string(StatusPending)}, nil

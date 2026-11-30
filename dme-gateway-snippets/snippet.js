@@ -22,6 +22,20 @@
 
 const DME_SERVER_URL = "https://dme-server.example.com"; // TODO: 改为实际 dme-server 地址
 
+// push register/verify/unregister/wake body 上限（G1：超限 413 不回源）。
+// 与 Worker 版 MAX_PROXY_BODY_BYTES 对齐。
+const MAX_PROXY_BODY_BYTES = 64 * 1024;
+
+// 允许代理的 POST 端点（dme-server push + 批量盲查）。
+// v1.1.0 起 push 发送方唤醒模型走网关（与 Worker 版 PROXY_POST_PATHS 对齐）。
+const PROXY_POST_PATHS = new Set([
+  "/xrpc/dme.batch.get",
+  "/xrpc/dme.push.register",
+  "/xrpc/dme.push.verify",
+  "/xrpc/dme.push.unregister",
+  "/xrpc/dme.push.wake",
+]);
+
 export default {
   async fetch(request) {
     const url = new URL(request.url);
@@ -37,14 +51,14 @@ export default {
       return new Response("ok");
     }
 
-    // 盲查转发：改写目标 URL，body 以流原样透传，响应直接 return（不读、不包）
-    if (url.pathname === "/xrpc/dme.batch.get" && request.method === "POST") {
-      const target = resolveServer(request) + "/xrpc/dme.batch.get";
-      return fetch(new Request(target, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: request.body,
-      }));
+    // VAPID 公钥（GET，push 订阅前置）
+    if (url.pathname === "/xrpc/dme.push.vapid" && request.method === "GET") {
+      return proxy(request, url.pathname);
+    }
+
+    // push + 盲查转发：64KB 上限内改写目标 URL 转发，响应直接 return
+    if (PROXY_POST_PATHS.has(url.pathname) && request.method === "POST") {
+      return proxy(request, url.pathname);
     }
 
     // blob 代理：参数拼装后转发到 PDS，响应直接 return（缓存交给 Cache Rules）
@@ -66,6 +80,39 @@ export default {
     return fetch(request);
   },
 };
+
+/**
+ * 反向代理到 dme-server 的指定端点（与 Worker 版 proxy 语义对齐）。
+ *
+ * GET（vapid）无 body 直接转发；POST 先经 content-length 快速检查再读
+ * body 复查（64KB 上限，超限 413 不回源）。batch.get 的 body 是小 JSON，
+ * 读成字符串无流式损耗；blob 是 GET 不走这里。方法透传（GET vapid 不得
+ * 转 POST，review W6）。响应直接 return 不包装，CORS 头由 CF Transform
+ * Rules 统一补。不做任何限速（r7 用户裁定）。
+ */
+async function proxy(request, targetPath) {
+  const proxyMethod = request.method;
+  let body;
+  if (proxyMethod === "POST") {
+    const contentLength = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_PROXY_BODY_BYTES) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    body = await request.text();
+    if (body.length > MAX_PROXY_BODY_BYTES) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+  }
+
+  const target = resolveServer(request) + targetPath;
+  return fetch(
+    new Request(target, {
+      method: proxyMethod,
+      headers: { "Content-Type": "application/json" },
+      body: body,
+    }),
+  );
+}
 
 // 允许请求头 dme-server 动态覆盖目标 server（便于多 server 部署 / 测试）
 function resolveServer(request) {

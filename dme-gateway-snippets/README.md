@@ -10,7 +10,8 @@ DME 网关的 **Cloudflare Snippets** 版本，是 `dme-gateway`（Worker 版）
 
 - 不读上游响应 body、不 `arrayBuffer()` 拷贝、不 `clone()`、不重建 Response —— 响应流式透传
 - 不在 snippet 里写 CORS 头、不做缓存、不设 Cache-Control
-- CPU 开销只有 URL 字符串拼接（微秒级），远低于 Snippets 5ms/请求 限制；大 blob 零拷贝
+- POST 代理端点会读 request body（≤64KB 小 JSON）做上限校验；blob（GET）零读零拷贝
+- CPU 开销只有 URL 字符串拼接与少量 body 校验，远低于 Snippets 5ms/请求 限制；大 blob 零拷贝
 
 响应侧全部交给 CF 原生规则：
 
@@ -46,8 +47,13 @@ Snippets 不走 `wrangler deploy`，在 Cloudflare Dashboard 配置：
 匹配表达式（只覆盖需要的路径）：
 
 ```
-(http.request.uri.path in {"/xrpc/dme.file.blob" "/xrpc/dme.batch.get" "/_health"}) or (http.request.method eq "OPTIONS")
+(http.request.uri.path in {"/xrpc/dme.file.blob" "/xrpc/dme.batch.get" "/xrpc/dme.push.vapid" "/xrpc/dme.push.register" "/xrpc/dme.push.verify" "/xrpc/dme.push.unregister" "/xrpc/dme.push.wake" "/_health"}) or (http.request.method eq "OPTIONS")
 ```
+
+> v1.1.0 起网关新增 push 代理端点（发送方唤醒模型）：`dme.push.vapid`（GET）
+> 与 `dme.push.register/verify/unregister/wake`（POST），POST body 上限 64KB
+> 超限 413 不回源——与 Worker 版 `PROXY_POST_PATHS` / `MAX_PROXY_BODY_BYTES`
+> 对齐。**如果 Snippet 匹配表达式没加这些路径，push 请求根本不会进 snippet。**
 
 ### 2. CORS：Response Header Transform Rule
 
@@ -71,6 +77,7 @@ Rules → Transform Rules → Response Header → Set static headers（作用于
 ```sh
 curl -i -X OPTIONS https://<your-domain>/xrpc/dme.batch.get        # 204 + CORS 头
 curl https://<your-domain>/_health                                 # ok
+curl https://<your-domain>/xrpc/dme.push.vapid                     # {"publicKey":"..."}
 curl -X POST https://<your-domain>/xrpc/dme.batch.get \
   -H 'Content-Type: application/json' -d '...'
 curl -i 'https://<your-domain>/xrpc/dme.file.blob?pds=https://shimeji.us-east.host.bsky.network&did=did:plc:xxx&cid=bafk...'  # 二次请求命中缓存 cf-cache-status: HIT

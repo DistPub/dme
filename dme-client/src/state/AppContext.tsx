@@ -497,8 +497,14 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       if (info.membersAfter < info.membersBefore) {
         sender.resetAfterShrink(info.groupId);
       } else {
-        deriveWakeToken(info.prevExporterSecret, info.groupId)
-          .then((prevToken) => sender.onSessionAdvanced(info.groupId, prevToken))
+        // r8.7：1v1（groupId = 对方 did）历史需双视角——receiver-view 用
+        // 同一 prev secret + 本机 did 派生，供落后的接收方注册匹配。
+        const derivations: Promise<string>[] = [deriveWakeToken(info.prevExporterSecret, info.groupId)];
+        if (info.groupId.startsWith('did:') && didRef.current) {
+          derivations.push(deriveWakeToken(info.prevExporterSecret, didRef.current));
+        }
+        Promise.all(derivations)
+          .then((prevTokens) => sender.onSessionAdvanced(info.groupId, prevTokens))
           .catch((err) => console.warn('[dme:push] wake history roll failed:', err));
       }
       // r8.1：本机应用 commit（含接收他人的 commit）同样推进了 epoch——
@@ -524,7 +530,11 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     if (!pushSenderRef.current) pushSenderRef.current = new WakeSender();
     // r8.6：wake 带本机注册 secret 供服务端自排除（惰性求值——manager 此时
     // 可能尚未创建，wake 发生时 pushManagerRef 已就绪）。
-    void pushSenderRef.current.init(storage, async () => (await pushManagerRef.current?.getRegistrationSecret()) ?? null);
+    void pushSenderRef.current.init(
+      storage,
+      async () => (await pushManagerRef.current?.getRegistrationSecret()) ?? null,
+      () => didRef.current,
+    );
     if (!pushTransportRef.current) pushTransportRef.current = selectPushTransport();
     const transport = pushTransportRef.current;
     if (!pushManagerRef.current) {
@@ -1612,7 +1622,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
         // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
         return send.then((result) => {
-          if (extra && extra[0]) pushSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
+          if (extra && extra[0]) pushSenderRef.current?.onSessionAdvanced(groupId, [extra[0]]);
           return result;
         });
       },
@@ -4675,7 +4685,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         // 投递成功即滚动 wake 历史（本机 commit 不经本机 poller）。
         createEnvelope: (envelope) =>
           sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
-            pushSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
+            pushSenderRef.current?.onSessionAdvanced(groupId, [preCommitWakeToken]);
             return result;
           }),
         groupSeq: seqMeta.seq,

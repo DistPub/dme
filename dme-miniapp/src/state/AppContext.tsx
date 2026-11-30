@@ -403,7 +403,12 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     storageRef.current = next;
     setStorage(next);
     if (wakeSenderRef.current) {
-      wakeSenderRef.current.init(next);
+      // r8.7：1v1 wake 需要本机 did 派生「接收方视角」token（接收方注册的
+      // token context = 好友 did = 本机 did）。
+      wakeSenderRef.current.init(next, function () {
+        const s = sessionRef.current;
+        return s ? s.did : '';
+      });
       if (!next) wakeSenderRef.current.cancelPending(); // 登出/清号：取消未触发的延迟 wake
     }
   }, []);
@@ -731,9 +736,15 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           sender.resetAfterShrink(info.groupId);
           return;
         }
-        deriveWakeToken(info.prevExporterSecret, info.groupId)
-          .then(function (prevToken) {
-            sender.onSessionAdvanced(info.groupId, prevToken);
+        // r8.7：1v1（groupId = 对方 did）历史需双视角——receiver-view 用
+        // 同一 prev secret + 本机 did 派生，供落后的接收方注册匹配。
+        const derivations: Promise<string>[] = [deriveWakeToken(info.prevExporterSecret, info.groupId)];
+        if (info.groupId.indexOf('did:') === 0 && activeSession.did) {
+          derivations.push(deriveWakeToken(info.prevExporterSecret, activeSession.did));
+        }
+        Promise.all(derivations)
+          .then(function (prevTokens) {
+            sender.onSessionAdvanced(info.groupId, prevTokens);
           })
           .catch(function (err) {
             console.warn('[dme:push] wake history roll failed:', err);
@@ -1555,7 +1566,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
         // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
         return send.then((result) => {
-          if (extra && extra[0]) wakeSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
+          if (extra && extra[0]) wakeSenderRef.current?.onSessionAdvanced(groupId, [extra[0]]);
           return result;
         });
       },
@@ -4310,7 +4321,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           // r8：wake 带 pre-commit token；投递成功即滚动 wake 历史
           createEnvelope: (envelope) =>
             sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
-              wakeSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
+              wakeSenderRef.current?.onSessionAdvanced(groupId, [preCommitWakeToken]);
               return result;
             }),
           groupSeq: seqMeta.seq,

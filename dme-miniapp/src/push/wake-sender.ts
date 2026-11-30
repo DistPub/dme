@@ -20,17 +20,24 @@ import { deriveWakeToken } from '../crypto/wake-token';
 var WAKE_DELAY_MS = 2000;
 var WAKE_TIMEOUT_MS = 3000;
 var WAKE_HISTORY_KEY = 'push:wakeHistory';
-var WAKE_HISTORY_MAX = 2;
+/** r8.7：1v1 历史双视角（own-view + receiver-view）各占一槽，扩到 4 保两代。 */
+var WAKE_HISTORY_MAX = 4;
 
 export class WakeSender {
   private history: Record<string, string[]> = {};
   private storage: { getRaw(key: string): Promise<string | null>; putRaw(key: string, value: string): Promise<void> } | null = null;
+  /** r8.7：本机 did——1v1 的 groupId 两端不对称（= 对方 did），wake 需补接收方视角 token。 */
+  private getOwnDid: (() => string) | null = null;
   private pendingTimers: { [key: string]: ReturnType<typeof setTimeout> } = {};
   private timerSeq = 0;
 
-  init(storage: { getRaw(key: string): Promise<string | null>; putRaw(key: string, value: string): Promise<void> } | null): void {
+  init(
+    storage: { getRaw(key: string): Promise<string | null>; putRaw(key: string, value: string): Promise<void> } | null,
+    getOwnDid?: () => string,
+  ): void {
     var self = this;
     self.storage = storage;
+    self.getOwnDid = getOwnDid || null;
     if (!storage) return;
     storage.getRaw(WAKE_HISTORY_KEY)
       .then(function (raw) {
@@ -55,9 +62,13 @@ export class WakeSender {
     });
   }
 
-  onSessionAdvanced(groupId: string, prevToken: string): void {
+  /**
+   * r8.7：prevTokens 为数组——1v1（groupId = 对方 did）历史需双视角：
+   * [own-view(token(prevSecret, groupId)), receiver-view(token(prevSecret, ownDid))]。
+   */
+  onSessionAdvanced(groupId: string, prevTokens: string[]): void {
     var prev = this.history[groupId] || [];
-    var next = [prevToken].concat(prev).slice(0, WAKE_HISTORY_MAX);
+    var next = prevTokens.concat(prev).slice(0, WAKE_HISTORY_MAX);
     this.history[groupId] = next;
     this.persist();
   }
@@ -115,15 +126,34 @@ export class WakeSender {
   private doWake(pds: DmePds, poller: DmePoller | null, groupId: string, baseTokens: string[]): void {
     var self = this;
     var session = poller ? poller.getSession(groupId) : null;
-    var livePromise: Promise<string[]> = session
-      ? deriveWakeToken(session.getExporterSecret(), groupId).then(function (live) {
-          var out = [live];
-          for (var i = 0; i < baseTokens.length; i++) {
-            if (baseTokens[i] !== live) out.push(baseTokens[i]);
+    var exporterSecret: Uint8Array | null = session ? session.getExporterSecret() : null;
+    let livePromise: Promise<string[]>;
+    if (exporterSecret) {
+      // const 收窄：闭包内 TS 保持非空类型
+      const secret = exporterSecret;
+      livePromise = deriveWakeToken(secret, groupId).then(function (live) {
+        var out = [live];
+        for (var i = 0; i < baseTokens.length; i++) {
+          if (baseTokens[i] !== live) out.push(baseTokens[i]);
+        }
+        // r8.7：1v1 的 groupId 两端不对称（handshake：会话 id = 好友的
+        // did）——补「接收方视角」token（context = 本机 did），否则私聊
+        // wake 永远匹配不到对方注册 → 私聊没有 push。群聊 groupId 全员
+        // 共享，无此问题。
+        if (groupId.indexOf('did:') === 0 && self.getOwnDid) {
+          var ownDid = self.getOwnDid();
+          if (ownDid) {
+            return deriveWakeToken(secret, ownDid).then(function (receiverView) {
+              if (receiverView !== live && out.indexOf(receiverView) < 0) out.push(receiverView);
+              return out;
+            });
           }
-          return out;
-        })
-      : Promise.resolve(baseTokens);
+        }
+        return out;
+      });
+    } else {
+      livePromise = Promise.resolve(baseTokens);
+    }
     livePromise
       .then(function (tokens) {
         if (tokens.length === 0) return;

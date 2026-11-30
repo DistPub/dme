@@ -48,6 +48,8 @@ const inFlight = new Set<string>();
 export interface RotationDeps {
   /** 全部会话（群聊 + 1v1）的 groupId 列表。 */
   listGroupIds(): Promise<string[]>;
+  /** 本机 did（r8.8：1v1 wake token context 规范化需要，见 wake-token.ts）。 */
+  ownDid: string;
   getSession(groupId: string): MlsSession | null;
   /** 回滚内存态：从序列化快照重建会话并重新挂到 poller。 */
   reloadSession(groupId: string, serialized: string): Promise<void>;
@@ -208,7 +210,7 @@ async function rotateSession(groupId: string, deps: RotationDeps): Promise<void>
   // r8：pre-commit 的 wake token 在同一快照点派生（此时尚未 updateOwnLeaf，
   // exporterSecret 仍是旧 epoch）——commit 信封用旧 epoch 加密，接收端只有
   // 在旧 epoch 上才能取到，wake 必须带旧 token（web-push 计划 C13）。
-  const preCommitWakeToken = await deriveWakeToken(session.getExporterSecret(), groupId);
+  const preCommitWakeToken = await deriveWakeToken(session.getExporterSecret(), groupId, deps.ownDid);
   try {
     const { commitMessage } = await session.updateOwnLeaf();
 

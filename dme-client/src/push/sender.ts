@@ -20,8 +20,7 @@ import { deriveWakeToken } from '../crypto/wake-token';
 const WAKE_DELAY_MS = 2_000;
 const WAKE_TIMEOUT_MS = 3_000;
 const WAKE_HISTORY_KEY = 'push:wakeHistory';
-/** r8.7：1v1 历史双视角（own-view + receiver-view）各占一槽，扩到 4 保两代。 */
-const WAKE_HISTORY_MAX = 4;
+const WAKE_HISTORY_MAX = 2;
 
 type WakeStorage = { getRaw(key: string): Promise<string | null>; putRaw(key: string, value: string): Promise<void> };
 /** r8.6：发送方自排除——wake 时带上本机注册 secret，服务端跳过本机注册。 */
@@ -63,14 +62,13 @@ export class WakeSender {
   }
 
   /**
-   * 会话推进（epoch 变化）：把「推进前的 token」头插历史，保留最近 4 个。
-   * r8.7：1v1 的 groupId 两端不对称（= 对方 did），历史需双视角——调用方
-   * 传入 [own-view, receiver-view]（receiver-view = 同一 prev secret 用
-   * 本机 did 派生，供落后接收方的注册匹配）。
+   * 会话推进（epoch 变化）：把「推进前的 token」头插历史，保留最近 2 个。
+   * prevToken 由调用方在推进前快照点派生（prevExporterSecret，r8.8 起经
+   * wakeTokenContext 规范化——1v1 两端对称）。
    */
-  onSessionAdvanced(groupId: string, prevTokens: string[]): void {
+  onSessionAdvanced(groupId: string, prevToken: string): void {
     const prev = this.history.get(groupId) ?? [];
-    this.history.set(groupId, [...prevTokens, ...prev].slice(0, WAKE_HISTORY_MAX));
+    this.history.set(groupId, [prevToken, ...prev].slice(0, WAKE_HISTORY_MAX));
     this.persist();
   }
 
@@ -130,27 +128,14 @@ export class WakeSender {
   private async doWake(pds: DmePds, poller: DmePoller | null, groupId: string, baseTokens: string[]): Promise<void> {
     try {
       const tokens = [...baseTokens];
-      const pushTok = (t?: string) => {
-        if (t && !tokens.includes(t)) tokens.push(t);
-      };
       // live token 补在发送时刻派生（此时 session 可能又推进了——正是最新 epoch）。
+      // r8.8：deriveWakeToken 内部对 1v1 规范化 context（两端 DID 排序拼接），
+      // 两端 token 对称——直接匹配接收方注册。
       const session = poller?.getSession(groupId);
       if (session) {
-        const secret = session.getExporterSecret();
-        const live = await deriveWakeToken(secret, groupId);
-        pushTok(live);
-        // r8.7：1v1 的 groupId 两端不对称（handshake.ts：会话 id = 好友的
-        // did）——本机的 token context 是对方 did，而接收方注册的 token
-        // context 是本机 did。不补「接收方视角」token（context = 本机
-        // did），私聊 wake 永远匹配不到对方注册 → 私聊没有 push 通知。
-        // 群聊 groupId 全员共享，无此问题。
-        if (groupId.startsWith('did:') && this.getOwnDid) {
-          const ownDid = this.getOwnDid();
-          if (ownDid) {
-            const liveReceiverView = await deriveWakeToken(secret, ownDid);
-            pushTok(liveReceiverView);
-          }
-        }
+        const ownDid = this.getOwnDid?.() ?? '';
+        const live = await deriveWakeToken(session.getExporterSecret(), groupId, ownDid);
+        if (!tokens.includes(live)) tokens.unshift(live);
       }
       if (tokens.length === 0) return;
       const controller = new AbortController();

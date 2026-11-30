@@ -736,15 +736,10 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           sender.resetAfterShrink(info.groupId);
           return;
         }
-        // r8.7：1v1（groupId = 对方 did）历史需双视角——receiver-view 用
-        // 同一 prev secret + 本机 did 派生，供落后的接收方注册匹配。
-        const derivations: Promise<string>[] = [deriveWakeToken(info.prevExporterSecret, info.groupId)];
-        if (info.groupId.indexOf('did:') === 0 && activeSession.did) {
-          derivations.push(deriveWakeToken(info.prevExporterSecret, activeSession.did));
-        }
-        Promise.all(derivations)
-          .then(function (prevTokens) {
-            sender.onSessionAdvanced(info.groupId, prevTokens);
+        // r8.8：wake token context 规范化（1v1 两端 DID 排序拼接，对称）。
+        deriveWakeToken(info.prevExporterSecret, info.groupId, activeSession.did)
+          .then(function (prevToken) {
+            sender.onSessionAdvanced(info.groupId, prevToken);
           })
           .catch(function (err) {
             console.warn('[dme:push] wake history roll failed:', err);
@@ -1551,6 +1546,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     const activeKeys = identityKeysRef.current ?? identityKeys;
     if (!session || !activeStorage || !activePds || !activePoller || !activeKeys) return;
     const deps: RotationDeps = {
+      ownDid: sessionRef.current ? sessionRef.current.did : '',
       listGroupIds: () => activeStorage.listGroups(),
       getSession: (groupId) => activePoller.getSession(groupId),
       reloadSession: async (groupId, serialized) => {
@@ -1566,7 +1562,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
         // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
         return send.then((result) => {
-          if (extra && extra[0]) wakeSenderRef.current?.onSessionAdvanced(groupId, [extra[0]]);
+          if (extra && extra[0]) wakeSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
           return result;
         });
       },
@@ -3011,7 +3007,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                     // Phase 1.0：先快照提交前状态，commit 投群 queueId 空间
                     const preCommitState = groupSession.serialize();
                     // r8：pre-commit wake token（exporterSecret 仍为旧 epoch）
-                    const preCommitWakeToken = await deriveWakeToken(groupSession.getExporterSecret(), left.groupId);
+                    const preCommitWakeToken = await deriveWakeToken(groupSession.getExporterSecret(), left.groupId, userDid);
 
                     // 宣言门禁（约定7）：群主执行退群清理 commit 前必须先宣言；
                     // taken/stale 已置 sibling-rotated 提示恢复备份，fail-closed 放弃
@@ -4278,7 +4274,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         // Phase 1.0：每个 commit 产生前快照，投递改走群 queueId 空间（见 commit-delivery.ts）
         const preCommitState = mlsSession.serialize();
         // r8：pre-commit wake token（此时刻 exporterSecret 仍是本条 commit 前的 epoch）
-        const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
+        const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId, session.did);
         const { welcome, commitMessage } = await mlsSession.addMember(keyPackage);
 
         const welcomeMsg = createGroupWelcome({
@@ -4321,7 +4317,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           // r8：wake 带 pre-commit token；投递成功即滚动 wake 历史
           createEnvelope: (envelope) =>
             sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
-              wakeSenderRef.current?.onSessionAdvanced(groupId, [preCommitWakeToken]);
+              wakeSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
               return result;
             }),
           groupSeq: seqMeta.seq,
@@ -4441,7 +4437,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       // Phase 1.0：先快照「提交前状态」，commit 投群 queueId 空间（见 commit-delivery.ts）
       const preCommitState = mlsSession.serialize();
       // r8：pre-commit wake token（exporterSecret 仍为旧 epoch）
-      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
+      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId, session.did);
 
       // 宣言门禁（约定7）：踢人 commit 前必须先宣言；taken/stale 已置标记
       // 提示恢复备份，fail-closed 静默放弃本次操作

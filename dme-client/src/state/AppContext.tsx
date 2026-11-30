@@ -497,14 +497,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       if (info.membersAfter < info.membersBefore) {
         sender.resetAfterShrink(info.groupId);
       } else {
-        // r8.7：1v1（groupId = 对方 did）历史需双视角——receiver-view 用
-        // 同一 prev secret + 本机 did 派生，供落后的接收方注册匹配。
-        const derivations: Promise<string>[] = [deriveWakeToken(info.prevExporterSecret, info.groupId)];
-        if (info.groupId.startsWith('did:') && didRef.current) {
-          derivations.push(deriveWakeToken(info.prevExporterSecret, didRef.current));
-        }
-        Promise.all(derivations)
-          .then((prevTokens) => sender.onSessionAdvanced(info.groupId, prevTokens))
+        // r8.8：wake token context 规范化（1v1 两端 DID 排序拼接，对称）。
+        deriveWakeToken(info.prevExporterSecret, info.groupId, didRef.current)
+          .then((prevToken) => sender.onSessionAdvanced(info.groupId, prevToken))
           .catch((err) => console.warn('[dme:push] wake history roll failed:', err));
       }
       // r8.1：本机应用 commit（含接收他人的 commit）同样推进了 epoch——
@@ -1607,6 +1602,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   const runRotationCheck = useCallback((): void => {
     if (!session || !storage || !pds || !poller || !identityKeys) return;
     const deps: RotationDeps = {
+      ownDid: session.did,
       listGroupIds: () => storage.listGroups(),
       getSession: (groupId) => poller.getSession(groupId),
       reloadSession: async (groupId, serialized) => {
@@ -1622,7 +1618,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
         // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
         return send.then((result) => {
-          if (extra && extra[0]) pushSenderRef.current?.onSessionAdvanced(groupId, [extra[0]]);
+          if (extra && extra[0]) pushSenderRef.current?.onSessionAdvanced(groupId, extra[0]);
           return result;
         });
       },
@@ -4489,7 +4485,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     // 投进群自己的 queueId 空间（不再依赖成对 1v1 会话，见 commit-delivery.ts）
     const preCommitState = mlsSession.serialize();
     // r8：pre-commit wake token 在同一快照点派生（exporterSecret 仍为旧 epoch）
-    const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
+    const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId, session.did);
 
     // 宣言门禁（约定7）：踢人 commit 前必须先宣言；taken/stale 已置标记
     // 提示恢复备份，fail-closed 静默放弃本次操作
@@ -4635,7 +4631,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       // Phase 1.0：每个 commit 产生前快照，投递改走群 queueId 空间（见 commit-delivery.ts）
       const preCommitState = mlsSession.serialize();
       // r8：pre-commit wake token（此时刻 exporterSecret 仍是本条 commit 前的 epoch）
-      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId);
+      const preCommitWakeToken = await deriveWakeToken(mlsSession.getExporterSecret(), groupId, session.did);
       const { welcome, commitMessage } = await mlsSession.addMember(keyPackage);
 
       const welcomeMsg = createGroupWelcome({
@@ -4685,7 +4681,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         // 投递成功即滚动 wake 历史（本机 commit 不经本机 poller）。
         createEnvelope: (envelope) =>
           sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
-            pushSenderRef.current?.onSessionAdvanced(groupId, [preCommitWakeToken]);
+            pushSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
             return result;
           }),
         groupSeq: seqMeta.seq,

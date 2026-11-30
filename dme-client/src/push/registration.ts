@@ -192,7 +192,7 @@ export class PushRegistrationManager {
       const tokens: string[] = [];
       for (const [groupId, session] of poller.getSessionsSnapshot()) {
         try {
-          tokens.push(await deriveWakeToken(session.getExporterSecret(), groupId));
+          tokens.push(await deriveWakeToken(session.getExporterSecret(), groupId, this.getDid()));
         } catch (err) {
           console.warn('[dme:push] deriveWakeToken failed for', groupId, err);
         }

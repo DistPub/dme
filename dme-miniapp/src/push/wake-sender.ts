@@ -20,8 +20,7 @@ import { deriveWakeToken } from '../crypto/wake-token';
 var WAKE_DELAY_MS = 2000;
 var WAKE_TIMEOUT_MS = 3000;
 var WAKE_HISTORY_KEY = 'push:wakeHistory';
-/** r8.7：1v1 历史双视角（own-view + receiver-view）各占一槽，扩到 4 保两代。 */
-var WAKE_HISTORY_MAX = 4;
+var WAKE_HISTORY_MAX = 2;
 
 export class WakeSender {
   private history: Record<string, string[]> = {};
@@ -62,13 +61,10 @@ export class WakeSender {
     });
   }
 
-  /**
-   * r8.7：prevTokens 为数组——1v1（groupId = 对方 did）历史需双视角：
-   * [own-view(token(prevSecret, groupId)), receiver-view(token(prevSecret, ownDid))]。
-   */
-  onSessionAdvanced(groupId: string, prevTokens: string[]): void {
+  /** prevToken 由调用方在推进前快照点派生（r8.8 起 context 已规范化对称）。 */
+  onSessionAdvanced(groupId: string, prevToken: string): void {
     var prev = this.history[groupId] || [];
-    var next = prevTokens.concat(prev).slice(0, WAKE_HISTORY_MAX);
+    var next = [prevToken].concat(prev).slice(0, WAKE_HISTORY_MAX);
     this.history[groupId] = next;
     this.persist();
   }
@@ -131,23 +127,13 @@ export class WakeSender {
     if (exporterSecret) {
       // const 收窄：闭包内 TS 保持非空类型
       const secret = exporterSecret;
-      livePromise = deriveWakeToken(secret, groupId).then(function (live) {
+      // r8.8：deriveWakeToken 内部对 1v1 规范化 context（两端 DID 排序拼接），
+      // 两端 token 对称——直接匹配接收方注册。
+      var ownDid = self.getOwnDid ? self.getOwnDid() : '';
+      livePromise = deriveWakeToken(secret, groupId, ownDid).then(function (live) {
         var out = [live];
         for (var i = 0; i < baseTokens.length; i++) {
           if (baseTokens[i] !== live) out.push(baseTokens[i]);
-        }
-        // r8.7：1v1 的 groupId 两端不对称（handshake：会话 id = 好友的
-        // did）——补「接收方视角」token（context = 本机 did），否则私聊
-        // wake 永远匹配不到对方注册 → 私聊没有 push。群聊 groupId 全员
-        // 共享，无此问题。
-        if (groupId.indexOf('did:') === 0 && self.getOwnDid) {
-          var ownDid = self.getOwnDid();
-          if (ownDid) {
-            return deriveWakeToken(secret, ownDid).then(function (receiverView) {
-              if (receiverView !== live && out.indexOf(receiverView) < 0) out.push(receiverView);
-              return out;
-            });
-          }
         }
         return out;
       });

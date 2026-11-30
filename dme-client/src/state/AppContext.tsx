@@ -524,15 +524,18 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   // r8.9：push 通知标题映射——SW 收到 wake（payload 带 k=匹配 token）时
   // 查本地 token→会话标题（IndexedDB dme-push-titles，仅本机，不上传）。
   // 全量重写：poller 会话快照逐一派生 live token，标题取 GroupInfo.groupName
-  // （群）或 profile 缓存只读 displayName/handle（1v1，绝不发网络请求）。
-  // 匹配不到（token 刚轮换映射未刷新 / 无缓存）由 SW 兜底「隐世」/「DME」。
+  // （群，加 [群聊]/[Group] 前缀——通知里 1v1 与群一眼可分）或 profile 缓存
+  // 只读 displayName/handle（1v1，绝不发网络请求）。前缀语言随应用内 i18n
+  // 设置（页面侧拼好整串标题）。匹配不到（token 刚轮换映射未刷新 / 无缓存）
+  // 由 SW 兜底「隐世」/「DME」。
   const updatePushTitles = useCallback(async (): Promise<void> => {
     const pollerNow = pollerRef.current;
     const did = didRef.current;
     if (!pollerNow || !did) return;
     try {
+      const groupPrefix = t(language, 'push.groupPrefix');
       const groupInfos = storage ? await storage.listGroupInfos() : [];
-      const infoMap = new Map(groupInfos.map((g) => [g.groupId, g.groupName] as const));
+      const infoMap = new Map(groupInfos.map((g) => [g.groupId, `${groupPrefix} ${g.groupName}`] as const));
       const map: Record<string, string> = {};
       for (const [groupId, session] of pollerNow.getSessionsSnapshot()) {
         try {
@@ -547,7 +550,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     } catch (err) {
       console.warn('[dme:push] title map update failed:', err);
     }
-  }, [storage]);
+  }, [storage, language]);
   const updatePushTitlesRef = useRef(updatePushTitles);
   useEffect(() => { updatePushTitlesRef.current = updatePushTitles; }, [updatePushTitles]);
   // 标题变化（群改名 / profile 缓存被 UI 刷新 / 会话增删）大多伴随

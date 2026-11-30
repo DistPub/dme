@@ -139,6 +139,9 @@ export const zh: Record<string, string> = {
   'about.madeWith': 'made with 💖 by',
   'about.smitechowLabel': '@smitechow.com',
 
+  // push（r8.9 通知标题前缀，页面侧拼进 token→标题 映射）
+  'push.groupPrefix': '[群聊]',
+
   // chatlist
   'chatlist.title': '隐世',
   'chatlist.addGroup': '+ 群聊',
@@ -466,6 +469,9 @@ export const en: Record<string, string> = {
   'about.fateskyLabel': 'Fatesky',
   'about.madeWith': 'made with 💖 by',
   'about.smitechowLabel': '@smitechow.com',
+
+  // push（r8.9 notification title prefix, baked into the token→title map）
+  'push.groupPrefix': '[Group]',
 
   // chatlist
   'chatlist.title': 'DME',

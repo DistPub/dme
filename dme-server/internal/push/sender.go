@@ -83,6 +83,19 @@ type WebpushSender struct {
 	log             *slog.Logger
 }
 
+// normalizeSubscriber 把配置的 subject 归一成 webpush-go 期望的形态。
+// webpush-go 会对所有非 "https:" 前缀的值再补一个 "mailto:"（vapid.go），
+// 配置里写 "mailto:foo@bar" 会变成非法的 "mailto:mailto:foo@bar" ——
+// Apple（web.push.apple.com）严格校验 JWT sub，直接 403（r8.1 实测）。
+// 因此这里统一剥掉 "mailto:" 前缀，由库负责补。
+func normalizeSubscriber(subject string) string {
+	s := strings.TrimSpace(subject)
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+		return s
+	}
+	return strings.TrimPrefix(s, "mailto:")
+}
+
 // NewWebpushSender builds a sender with an SSRF-guarded HTTP client: the
 // Transport Dialer re-checks the host at connect time (DNS rebinding guard)
 // and redirects are not followed.
@@ -107,7 +120,7 @@ func NewWebpushSender(vapidPublicKey, vapidPrivateKey, vapidSubject string, allo
 	return &WebpushSender{
 		vapidPublicKey:  vapidPublicKey,
 		vapidPrivateKey: vapidPrivateKey,
-		vapidSubject:    vapidSubject,
+		vapidSubject:    normalizeSubscriber(vapidSubject),
 		allowedHosts:    allowedHosts,
 		client: &http.Client{
 			Timeout:       5 * time.Second,

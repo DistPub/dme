@@ -48,6 +48,7 @@ type job struct {
 	reg      *Registration
 	payload  []byte
 	deadline time.Time
+	op       string // 日志标签："wake" / "verify"
 }
 
 // Metrics are lightweight in-memory counters exposed via /_health.
@@ -158,6 +159,10 @@ func (s *Service) worker(ctx context.Context, id int) {
 // deliver sends one job on a background deadline so the HTTP handler
 // returning does not cancel the send (plan S8/L1-4).
 func (s *Service) deliver(j job) {
+	op := j.op
+	if op == "" {
+		op = "wake"
+	}
 	runCtx, cancel := context.WithDeadline(context.Background(), j.deadline)
 	defer cancel()
 
@@ -180,10 +185,10 @@ func (s *Service) deliver(j job) {
 		if dErr := s.registry.DeleteByRegID(j.reg.RegID); dErr != nil {
 			s.log.Warn("wake: failed to delete gone registration", "regId", shortID(j.reg.RegID), "err", dErr)
 		}
-		s.log.Info("push gone", "op", "gone", "regId", shortID(j.reg.RegID))
+		s.log.Info("push gone", "op", op, "regId", shortID(j.reg.RegID))
 		return
 	}
-	s.log.Warn("push send failed", "op", "wake", "regId", shortID(j.reg.RegID), "err", err)
+	s.log.Warn("push send failed", "op", op, "regId", shortID(j.reg.RegID), "err", err)
 }
 
 func shortID(id string) string {
@@ -373,7 +378,7 @@ func (s *Service) Wake(ctx context.Context, tokens []string) (int, error) {
 				continue
 			}
 			seenEndpoint[reg.Endpoint] = true
-			job := job{reg: reg, payload: []byte(`{"t":"w"}`), deadline: deadline}
+			job := job{reg: reg, payload: []byte(`{"t":"w"}`), deadline: deadline, op: "wake"}
 			select {
 			case s.queue <- job:
 				accepted++
@@ -396,7 +401,7 @@ func (s *Service) enqueueVerify(reg *Registration, nonceRaw string) {
 	if err != nil {
 		return
 	}
-	job := job{reg: reg, payload: payload, deadline: time.Now().Add(5 * time.Second)}
+	job := job{reg: reg, payload: payload, deadline: time.Now().Add(5 * time.Second), op: "verify"}
 	select {
 	case s.queue <- job:
 	default:

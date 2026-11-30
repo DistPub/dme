@@ -89,13 +89,22 @@ export class PushRegistrationManager {
   // 开关
   // ------------------------------------------------------------------
 
-  /** 开启推送：立即订阅 + 注册（绕过 debounce）。 */
+  /**
+   * 开启推送（r8.1：授权即开启）。开关渲染只反映用户意图——本方法写完
+   * enabled 就立即返回，订阅/注册在网络层后台执行；失败不回滚 enabled，
+   * 只表现为 status 停在 pending（设置页可见并可重试）。
+   */
   async enable(): Promise<void> {
     await this.storage.putRaw(KEY_ENABLED, 'true');
-    await this.doSync(true);
+    void this.doSync(true).catch((err) => {
+      console.warn('[dme:push] enable sync failed:', err);
+    });
   }
 
-  /** 关闭推送：注销 + 退订 + 清理本地键（历史表保留给 sender 处理）。 */
+  /**
+   * 关闭推送（r8.1：与 enable 对称）——立即清本地状态让开关即时关闭，
+   * 注销/退订的网络请求后台执行（best-effort）。
+   */
   async disable(): Promise<void> {
     await this.storage.putRaw(KEY_ENABLED, 'false');
     const secret = (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
@@ -109,18 +118,6 @@ export class PushRegistrationManager {
         // 保留内存缓存 endpoint
       }
     }
-    if (secret && endpoint) {
-      try {
-        await this.pds.unregisterPush(secret);
-      } catch (err) {
-        console.warn('[dme:push] unregister failed:', err);
-      }
-      try {
-        await this.transport.unsubscribe(endpoint, this.getDid());
-      } catch (err) {
-        console.warn('[dme:push] transport unsubscribe failed:', err);
-      }
-    }
     await this.storage.deleteRaw(KEY_SECRET);
     await this.storage.deleteRaw(KEY_SUBSCRIPTION);
     await this.setStatus(null);
@@ -128,6 +125,15 @@ export class PushRegistrationManager {
     this.pendingRetryCount = 0;
     this.cachedSecret = null;
     this.cachedEndpoint = null;
+    if (secret && endpoint) {
+      const did = this.getDid();
+      void this.pds.unregisterPush(secret).catch((err) => {
+        console.warn('[dme:push] unregister failed:', err);
+      });
+      void this.transport.unsubscribe(endpoint, did).catch((err) => {
+        console.warn('[dme:push] transport unsubscribe failed:', err);
+      });
+    }
   }
 
   // ------------------------------------------------------------------

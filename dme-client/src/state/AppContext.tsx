@@ -5110,6 +5110,9 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       keyRotationIntervalMs, backupRequired, appViewProxy, serverUrl, gatewayUrl,
       pendingInvites, groupInfos, receivedGroupInvites, pendingRescueInvites, blockList, soundEnabled,
       embedMismatch, embedTokenApplied, loginStep, loginFormSnapshot,
+      // pushEnabled/pushStatus 必须在依赖里（r8.1 实测）：漏掉会让 useMemo
+      // 持续吐旧值——开关状态已更新但设置页不重渲染，动其他设置才刷新
+      pushEnabledState, pushStatusState, pushTransportModeState, enablePush, disablePush, retryVerifyPush,
       login, cancel2FA, logout, restoreSession, setupIdentity, declareKeysAction,
       backupIdentity, backupIdentityGuarded, peekBackupConflict, restoreIdentityFromBackup, hasIdentityBackup,
       sendMessage, sendFileMessage, retryUploadFileMessage, sendReaction, downloadFile, deleteFriend, markConversationAsRead, generateInviteQr, trackInvitePendingWelcome, deletePendingWelcome, acceptInviteQr,

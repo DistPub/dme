@@ -66,6 +66,24 @@ export class StandalonePushTransport implements PushTransport {
     return toPayload(subscription.toJSON());
   }
 
+  /**
+   * r8.3：当前活订阅对账。iOS Safari 不触发 pushsubscriptionchange 且会
+   * 静默作废/更换订阅，sync 每次都必须拿它与本地缓存比对（调用方负责
+   * 以活订阅为准、旧 endpoint 作 previousEndpoint）。
+   */
+  async getLiveSubscription(): Promise<PushSubscriptionPayload | null> {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      return null;
+    }
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const sub = await registration.pushManager.getSubscription();
+      return sub ? toPayload(sub.toJSON()) : null;
+    } catch {
+      return null;
+    }
+  }
+
   async unsubscribe(endpoint: string, _did: string): Promise<void> {
     if (!('serviceWorker' in navigator)) return;
     const registration = await navigator.serviceWorker.ready;

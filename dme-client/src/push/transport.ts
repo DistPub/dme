@@ -38,6 +38,14 @@ export interface PushTransport {
   onWake(handler: ((payload: Record<string, unknown> | null) => void) | null): void;
   /** 浏览器重新签发订阅（pushsubscriptionchange）广播。置 null 解除监听。 */
   onSubscriptionChanged(cb: ((subscription: EmbedPushSubscription | null) => void) | null): void;
+  /**
+   * r8.3：读取浏览器当前活订阅（pushManager.getSubscription()），无则 null。
+   * 仅 standalone 实现——iOS Safari 不触发 pushsubscriptionchange 且会静默
+   * 作废/更换订阅，sync 必须拿它与本地缓存对账。embed（fatesky 托管订阅）
+   * 与 none 不实现：调用方必须判「方法是否存在」，绝不能把未实现当成
+   * 「订阅已死」去强制重订阅。
+   */
+  getLiveSubscription?(): Promise<PushSubscriptionPayload | null>;
 }
 
 export function selectPushTransport(): PushTransport {

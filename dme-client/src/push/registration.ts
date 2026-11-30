@@ -228,9 +228,36 @@ export class PushRegistrationManager {
         this.lastPendingRetryAt = now;
       }
 
-      // 1. 确保订阅存在。
+      // 1. 确保订阅存在并与浏览器活订阅对账（r8.3）。
+      // iOS Safari 根本不触发 pushsubscriptionchange（WebKit Bug 273063：
+      // "We don't fire PushSubscriptionChangeEvent"），却会静默作废/更换
+      // 订阅——只信本地缓存会把死 endpoint 反复 PUT 上去：wake 推到死
+      // endpoint → push 服务 410 → 服务端删注册（deliver ErrGone）→ 下次
+      // PUT 404 → 无 secret 重注册 → verify push →「推送已开启」每次启动
+      // 都弹。因此每次 sync 拿 getSubscription() 与缓存比对，以活订阅为准，
+      // 旧 endpoint 作 previousEndpoint 供服务端免重验接管（r8.2）。
+      let previousEndpoint = (await this.storage.getRaw(KEY_PREV_ENDPOINT)) ?? undefined;
       let subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
       let sub: PushSubscriptionPayload | null = subRaw ? (JSON.parse(subRaw) as PushSubscriptionPayload) : null;
+      const liveFn = this.transport.getLiveSubscription;
+      if (sub && liveFn) {
+        const live = await liveFn.call(this.transport).catch(() => null);
+        if (live && (live.endpoint !== sub.endpoint ||
+            live.keys.p256dh !== sub.keys.p256dh || live.keys.auth !== sub.keys.auth)) {
+          // Safari 静默换新订阅：以活订阅为准，旧 endpoint 供服务端免重验。
+          previousEndpoint = sub.endpoint;
+          await this.storage.putRaw(KEY_PREV_ENDPOINT, previousEndpoint);
+          sub = live;
+          subRaw = JSON.stringify(live);
+          await this.storage.putRaw(KEY_SUBSCRIPTION, subRaw);
+        } else if (!live) {
+          // 订阅已被 Safari 作废且无替代：按无订阅重新走 subscribe 流程，
+          // 旧 endpoint 照样作为 previousEndpoint 带上去。
+          previousEndpoint = sub.endpoint;
+          await this.storage.putRaw(KEY_PREV_ENDPOINT, previousEndpoint);
+          sub = null;
+        }
+      }
       if (!sub) {
         if (this.transport.mode === 'embed' && Date.now() < this.embedSubscribeFailedUntil) {
           return; // 宿主未实现/超时退避中
@@ -249,9 +276,9 @@ export class PushRegistrationManager {
       }
 
       // 2. 全量 PUT 注册（带 secret 或首次无 secret）。
-      // r8.2：携带暂存的旧 endpoint（订阅轮换场景），服务端匹配即免重验。
+      // r8.2/r8.3：携带 previousEndpoint（订阅轮换/对账场景），服务端匹配
+      // 即免重验接管新订阅。
       const secret = await this.storage.getRaw(KEY_SECRET);
-      const previousEndpoint = await this.storage.getRaw(KEY_PREV_ENDPOINT) ?? undefined;
       const { status: httpStatus, data } = await this.pds.registerPush({
         registrationSecret: secret ?? undefined,
         tokens,

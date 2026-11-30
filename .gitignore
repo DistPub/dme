@@ -26,4 +26,4 @@ __pycache__/
 /dme-miniapp/src/generated/
 
 # 本地需求文档（保留在本地，不入库）
-/FATESKY_BLOB_STORAGE_REQUIREMENTS.md
+docs/

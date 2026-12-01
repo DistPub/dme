@@ -18,6 +18,7 @@ import type { DmePoller } from '../poll/poller';
 import type { PushTransport, PushSubscriptionPayload } from './transport';
 import { deriveWakeToken } from '../crypto/wake-token';
 import { takeVerifyNonce } from './verify-nonce-cache';
+import { requestPushVerifyNonce } from '../embed/bridge';
 
 const KEY_ENABLED = 'push:enabled';
 const KEY_STATUS = 'push:status';
@@ -68,6 +69,9 @@ export class PushRegistrationManager {
   // 时新 ON 的 sync 不被旧 OFF 误杀）；新 ON 与旧 OFF 清理的互斥由 disable()
   // 网络清理的「执行时重读本地状态」守卫负责（见 disable 注释）。
   private syncGeneration = 0;
+  // r8.10：register 落 pending 后的兜底 nonce 拉取排程（见
+  // schedulePostRegisterNoncePull）。disable() 时清理。
+  private noncePullTimers: ReturnType<typeof setTimeout>[] = [];
 
   constructor(params: {
     storage: DmeStorage;
@@ -122,9 +126,25 @@ export class PushRegistrationManager {
    * 开启推送（r8.1：授权即开启）。开关渲染只反映用户意图——本方法写完
    * enabled 就立即返回，订阅/注册在网络层后台执行；失败不回滚 enabled，
    * 只表现为 status 停在 pending（设置页可见并可重试）。
+   *
+   * r8.10 幂等化（iOS embed 冷启动 verify 死循环的根因修复）：fatesky 每次
+   * 握手都会重发主开关（PUSH_SETTINGS {enabled:true} → enablePush → enable），
+   * 本地已是 enabled 时绝不能 force PUT——装配期那条 VERIFY_LOAD 拉到的是
+   * 上一个会话遗留的 verify nonce（10min TTL 内本可激活），force PUT 抢先
+   * 到达服务端触发 DemoteToPending 作废该 nonce，拉取回来的 verify 必 404，
+   * 注册永远 pending、每次冷启动重弹「推送已开启」。standalone 没有此问题
+   * 正是因为它只有 debounce 2s 的普通 sync，verify 赢了竞速。已 enabled 时
+   * 改走普通 sync()（debounce + 节流；token 集合变化仍会 PUT），PUT 最快
+   * 也要 2s 后才发出，装配拉取的 verify 先到 → 激活 → 后续 PUT 走
+   * replace_tokens，不再弹验证通知。
    */
   async enable(): Promise<void> {
+    const alreadyEnabled = (await this.storage.getRaw(KEY_ENABLED)) === 'true';
     await this.storage.putRaw(KEY_ENABLED, 'true');
+    if (alreadyEnabled) {
+      this.sync();
+      return;
+    }
     void this.doSync(true).catch((err) => {
       console.warn('[dme:push] enable sync failed:', err);
     });
@@ -148,6 +168,7 @@ export class PushRegistrationManager {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
+    this.clearNoncePullTimers();
     const secret = (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
     let endpoint: string | null = this.cachedEndpoint;
     const subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
@@ -395,6 +416,8 @@ export class PushRegistrationManager {
       await this.setStatus(newStatus);
       if (newStatus === 'pending') {
         this.lastPendingRetryAt = Date.now();
+        // r8.10：本次 PUT 产生的 verify nonce 兜底拉取（实时转发丢失时）。
+        this.schedulePostRegisterNoncePull();
       } else {
         this.pendingRetryCount = 0;
       }
@@ -419,6 +442,49 @@ export class PushRegistrationManager {
     if (nonce) {
       await this.handleVerifyPush(nonce);
     }
+  }
+
+  /**
+   * r8.10：register 落 pending 后的兜底 nonce 拉取。
+   *
+   * 背景：verify push 在 register 响应**之后**才由服务端异步发出，SW 先把
+   * nonce 落 IDB 再 postMessage 转发（standalone 直达页面；embed 需经
+   * SW→fatesky 页面→iframe 两跳）。iOS PWA 冷启动早期窗口该转发可能静默
+   * 丢失（r8.5 已知），而装配期的 VERIFY_LOAD/verifyStoredNonce 拉到的是
+   * 上一个会话的遗留 nonce（可能已被本次 PUT 作废）——两条路径都不中时
+   * nonce 就永远丢了，注册卡 pending、每次冷启动重弹「推送已开启」。
+   *
+   * 本方法在 PUT 响应后 5s / 20s 各追加一次拉取（此时页面必然就绪）：
+   * embed 走 DME_PUSH_VERIFY_LOAD 桥接（fatesky 不清 nonce，拉到已消费/
+   * 过期 nonce → verify 404 仅 warn）；standalone 直读本机 IDB（take 即删）。
+   * 拉取前先查 status：已 active（实时转发抢跑成功）则跳过。幂等：已有
+   * 排程不重复（同一 pending 会话多次 PUT 只排一轮）。
+   */
+  private schedulePostRegisterNoncePull(): void {
+    if (this.noncePullTimers.length > 0) return;
+    const gen = this.syncGeneration;
+    const pullOnce = async (): Promise<void> => {
+      if (gen !== this.syncGeneration) return;
+      if ((await this.getStatus()) !== 'pending') return;
+      let nonce: string | null = null;
+      if (this.transport.mode === 'embed') {
+        nonce = await requestPushVerifyNonce().catch(() => null);
+      } else {
+        nonce = await takeVerifyNonce();
+      }
+      if (nonce && gen === this.syncGeneration) {
+        await this.handleVerifyPush(nonce);
+      }
+    };
+    this.noncePullTimers = [
+      setTimeout(() => void pullOnce().catch(() => {}), 5_000),
+      setTimeout(() => void pullOnce().catch(() => {}), 20_000),
+    ];
+  }
+
+  private clearNoncePullTimers(): void {
+    for (const t of this.noncePullTimers) clearTimeout(t);
+    this.noncePullTimers = [];
   }
 
   /**
@@ -477,6 +543,8 @@ export class PushRegistrationManager {
     await this.setStatus(null);
     this.lastSyncedTokens = null;
     this.embedSubscribeFailedUntil = 0;
+    // r8.10：清掉旧注册的兜底拉取排程——重新 PUT 落 pending 后按新 nonce 重排。
+    this.clearNoncePullTimers();
     this.sync();
   }
 }

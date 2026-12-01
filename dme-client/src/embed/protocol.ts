@@ -50,6 +50,12 @@ export const DME_MSG = {
   PUSH_UNSUBSCRIBED: 'DME_PUSH_UNSUBSCRIBED', // fatesky → DME: {did, requestId}
   PUSH_WAKE: 'DME_PUSH_WAKE', // fatesky → DME: {...原始 push payload...}（{"t":"w"} 或 {"t":"v","n":<nonce>}）
   PUSH_SUBSCRIPTION_CHANGED: 'DME_PUSH_SUBSCRIPTION_CHANGED', // fatesky → DME: {subscription: PushSubscriptionJSON|null}（广播，无 requestId）
+  // r9 增量（需求 B/D/E）：推送设置单向同步 + 标题映射委托 + verify nonce 桥接取回。
+  // 协议契约仍与 fatesky src/lib/dme-embed/constants.ts byte-for-byte 同步。
+  PUSH_SETTINGS: 'DME_PUSH_SETTINGS', // fatesky → DME: {enabled: boolean}（fatesky 主开关，单向同步；装配前多条只留最新值）
+  PUSH_TITLES: 'DME_PUSH_TITLES', // DME → fatesky: {titles: Record<token, 标题>}（全量重写，fatesky origin IDB，SW 渲染会话名）
+  PUSH_VERIFY_LOAD: 'DME_PUSH_VERIFY_LOAD', // DME → fatesky: {requestId}（装配后拉取 SW 落盘的 verify nonce）
+  PUSH_VERIFY_DATA: 'DME_PUSH_VERIFY_DATA', // fatesky → DME: {requestId, nonce: string|null}（fatesky 不清 nonce，回包丢失下次再拉）
 } as const;
 
 /** Payload of the inbound `DME_SHARE` message (fatesky → DME). */

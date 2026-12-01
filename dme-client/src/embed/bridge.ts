@@ -57,6 +57,23 @@ let pushSubscriptionChangedHandler: ((sub: { endpoint: string; keys: { p256dh: s
 // DME_PUSH_WAKE 转发回调（verify/wake 统一入口）。
 let pushWakeHandler: ((payload: Record<string, unknown> | null) => void) | null = null;
 
+// r9 需求 B：DME_PUSH_SETTINGS 入站（fatesky 主开关单向同步）。
+// 装配竞态防护：fatesky 在 DME_TOKEN 后很快发送本消息，但 AppContext 的 push
+// handler 可能尚未注册（等 storage hydrate / session / pds 装配）——handler
+// 未就绪时只保留最新值单槽，注册时回放（postMessage 已成功，fatesky 无法
+// 感知丢失，所以必须由 DME 侧兜住）。
+let pushSettingsHandler: ((enabled: boolean) => void) | null = null;
+let pendingPushSettings: boolean | null = null;
+
+// r9 需求 D：PUSH_TITLES 出站（标题映射委托 fatesky origin IDB）。
+// bridge 出站本无缓冲机制（全部即时 postMessage）——parentOrigin 尚未确立
+// （未收到任何合法入站消息）时先存最新值单槽，首个合法入站消息 flush 补发。
+let pendingPushTitles: Record<string, string> | null = null;
+
+// r9 需求 E：PUSH_VERIFY_LOAD/DATA request/response 对（verify nonce 桥接取回）。
+let verifyRequestId = 0;
+const pendingVerifyRequests = new Map<number, (nonce: string | null) => void>();
+
 const READY_RETRY_MS = 2500;
 const READY_RETRY_MAX = 3;
 
@@ -89,6 +106,14 @@ function handleMessage(event: MessageEvent): void {
 
   // Record validated origin for outbound messages.
   parentOrigin = event.origin;
+
+  // r9 需求 D：首个合法入站消息即视为 bridge 就绪——flush 装配前缓存的
+  // PUSH_TITLES 最新映射（出站无缓冲机制的补发点）。
+  if (pendingPushTitles !== null) {
+    const titles = pendingPushTitles;
+    pendingPushTitles = null;
+    sendPushTitles(titles);
+  }
 
   if (data.type === DME_MSG.TOKEN) {
     const payload = data.payload;
@@ -244,6 +269,34 @@ function handleMessage(event: MessageEvent): void {
       pushWakeHandler?.((data.payload as Record<string, unknown>) ?? null);
     } catch (err) {
       console.error('embed push-wake handler failed:', err);
+    }
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_SETTINGS) {
+    // r9 需求 B：fatesky 主开关单向同步。enabled 必须 boolean，非法静默丢弃；
+    // handler 未就绪（AppContext 尚在装配）时只保留最新值，注册时回放。
+    const enabled = data.payload?.enabled;
+    if (typeof enabled === 'boolean') {
+      if (pushSettingsHandler) {
+        invokePushSettings(enabled);
+      } else {
+        pendingPushSettings = enabled;
+      }
+    }
+    return;
+  }
+
+  if (data.type === DME_MSG.PUSH_VERIFY_DATA) {
+    // r9 需求 E：nonce 桥接取回应答，按 requestId 匹配（模式同 BLOB_DATA）。
+    const payload = data.payload;
+    const reqId = payload?.requestId;
+    if (typeof reqId === 'number') {
+      const resolver = pendingVerifyRequests.get(reqId);
+      if (resolver) {
+        pendingVerifyRequests.delete(reqId);
+        resolver(typeof payload?.nonce === 'string' && payload.nonce ? payload.nonce : null);
+      }
     }
     return;
   }
@@ -567,6 +620,87 @@ export function onPushSubscriptionChanged(
   pushSubscriptionChangedHandler = handler;
 }
 
+// ---------------------------------------------------------------------------
+// r9：推送设置同步 / 标题映射委托 / verify nonce 桥接取回
+// ---------------------------------------------------------------------------
+
+function invokePushSettings(enabled: boolean): void {
+  try {
+    pushSettingsHandler?.(enabled);
+  } catch (err) {
+    console.error('embed push-settings handler failed:', err);
+  }
+}
+
+/**
+ * 注册 DME_PUSH_SETTINGS 入站回调（fatesky 主开关 → DME 内部推送开关）。
+ * 替换式；注册时若装配前已有 pending 值（只保留过最新一条）立即回放。
+ * 传 null 仅注销（AppContext effect cleanup 用），pending 保留——新 session
+ * 的 handler 注册后仍能回放到 fatesky 最近的开关状态。
+ */
+export function onPushSettings(handler: ((enabled: boolean) => void) | null): void {
+  pushSettingsHandler = handler;
+  if (handler && pendingPushSettings !== null) {
+    const enabled = pendingPushSettings;
+    pendingPushSettings = null;
+    invokePushSettings(enabled);
+  }
+}
+
+/**
+ * 全量推送 token→会话标题 映射给 fatesky（DME_PUSH_TITLES，fire-and-forget）。
+ * bridge 未就绪（未收到任何合法入站消息、parentOrigin 未确立）时只更新最新
+ * 值单槽，首个合法入站消息 flush 补发——bridge 出站无缓冲机制，须自建。
+ */
+export function sendPushTitles(titles: Record<string, string>): void {
+  if (!isEmbedContext()) return;
+
+  if (parentOrigin === null) {
+    pendingPushTitles = titles;
+    return;
+  }
+
+  window.parent.postMessage(
+    {
+      protocol: DME_EMBED_PROTOCOL,
+      type: DME_MSG.PUSH_TITLES,
+      payload: { titles },
+    },
+    parentOrigin,
+  );
+}
+
+/**
+ * 向 fatesky 拉取其 SW 落盘的 verify nonce（DME_PUSH_VERIFY_LOAD/DATA）。
+ * 15s 超时返回 null（宿主未实现/旧版/回包丢失）；fatesky 不清除已存 nonce，
+ * 回包丢失时下次装配再拉即可，不做重试。
+ */
+export function requestPushVerifyNonce(): Promise<string | null> {
+  if (!isEmbedContext()) return Promise.resolve(null);
+
+  const requestId = ++verifyRequestId;
+  const target = parentOrigin ?? resolveParentTargetOrigin();
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingVerifyRequests.delete(requestId);
+      resolve(null);
+    }, PUSH_REQUEST_TIMEOUT_MS);
+    pendingVerifyRequests.set(requestId, (nonce) => {
+      clearTimeout(timer);
+      resolve(nonce);
+    });
+    window.parent.postMessage(
+      {
+        protocol: DME_EMBED_PROTOCOL,
+        type: DME_MSG.PUSH_VERIFY_LOAD,
+        payload: { requestId },
+      },
+      target,
+    );
+  });
+}
+
 /**
  * Tear down the bridge: remove the message listener and reset all state.
  */
@@ -595,6 +729,12 @@ export function stop(): void {
   pendingPushRequests.clear();
   pushWakeHandler = null;
   pushSubscriptionChangedHandler = null;
+  // r9：push settings / titles / verify nonce 状态全部重置。
+  pushSettingsHandler = null;
+  pendingPushSettings = null;
+  pendingPushTitles = null;
+  for (const resolver of pendingVerifyRequests.values()) resolver(null);
+  pendingVerifyRequests.clear();
   if (pendingTokenTimer !== null) {
     clearTimeout(pendingTokenTimer);
     pendingTokenTimer = null;

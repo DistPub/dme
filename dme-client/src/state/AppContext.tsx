@@ -114,6 +114,9 @@ import {
   offChatActiveChange,
   onShare,
   onStartChat,
+  onPushSettings,
+  sendPushTitles,
+  requestPushVerifyNonce,
 } from '../embed/bridge';
 import type { EmbedSharePayload, EmbedStartChatPayload } from '../embed/protocol';
 import { computeActionNeeded, computeTotalUnread } from '../embed/unread';
@@ -528,6 +531,10 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
   // 只读 displayName/handle（1v1，绝不发网络请求）。前缀语言随应用内 i18n
   // 设置（页面侧拼好整串标题）。匹配不到（token 刚轮换映射未刷新 / 无缓存）
   // 由 SW 兜底「隐世」/「DME」。
+  // r9 需求 D：embed 下通知由 fatesky origin 的 SW 渲染，读不到 dme origin
+  // 的 IDB——映射经 bridge（DME_PUSH_TITLES）全量推给 fatesky，写入其
+  // origin IDB（它 SW 同源可读）；dme origin 的 IDB 写入省略（无消费者）。
+  // 标题拼接格式保持现状：群 [群聊]+群名，1v1 裸 displayName/handle。
   const updatePushTitles = useCallback(async (): Promise<void> => {
     const pollerNow = pollerRef.current;
     const did = didRef.current;
@@ -546,7 +553,11 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           console.warn('[dme:push] title map: deriveWakeToken failed for', groupId, err);
         }
       }
-      await savePushTitles(map);
+      if (isEmbedContext()) {
+        sendPushTitles(map);
+      } else {
+        await savePushTitles(map);
+      }
     } catch (err) {
       console.warn('[dme:push] title map update failed:', err);
     }
@@ -583,6 +594,18 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       });
     }
     const manager = pushManagerRef.current;
+    // r9 需求 B：fatesky 主开关 → DME 内部推送开关（复用现有 enable/disable）。
+    // 注册必须位于 manager 创建之后、首次 manager.sync() 之前——fatesky 每次
+    // 握手（DME_TOKEN 后）都会重发当前主开关，装配期间的值由 bridge 单槽
+    // 缓存并在此回放；若回放晚于首次 sync，旧的 push:enabled=true 会先自愈
+    // 重订阅，fatesky OFF 状态下用户仍收通知（需求 B3/B4 硬点）。
+    // enablePush/disablePush 为稳定 useCallback（依赖 refreshPushState 常稳），
+    // 无需进依赖数组。
+    onPushSettings((enabled) => {
+      void (enabled ? enablePush() : disablePush()).catch((err) =>
+        console.warn('[dme:push] settings sync failed:', err),
+      );
+    });
     transport.onWake((payload) => {
       const p = payload as { t?: string; n?: string } | null;
       if (p && p.t === 'v') {
@@ -601,7 +624,18 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     // r8.5：装配完成后立即取出 SW 存下的 verify nonce——iOS PWA 冷启动时
     // verify push 可能先于页面就绪到达，postMessage 丢失导致 nonce 无人
     // 处理、注册永远 pending（每次打开都重发 verify 弹「推送已开启」）。
-    void manager.verifyStoredNonce();
+    // r9 需求 E：embed 下 nonce 落在 fatesky origin IDB，dme 页面读不到，
+    // 经 bridge（DME_PUSH_VERIFY_LOAD/DATA）拉取——fatesky 不清 nonce，
+    // 回包丢失下次装配再拉即可，不做重试；standalone 保持直读，二者互斥。
+    if (isEmbedContext()) {
+      void requestPushVerifyNonce()
+        .then((nonce) => {
+          if (nonce) void manager.handleVerifyPush(nonce);
+        })
+        .catch((err) => console.warn('[dme:push] verify nonce fetch failed:', err));
+    } else {
+      void manager.verifyStoredNonce();
+    }
     const onVisible = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         manager.sync();
@@ -612,6 +646,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       document.removeEventListener('visibilitychange', onVisible);
       transport.onWake(null);
       transport.onSubscriptionChanged(null);
+      // r9 需求 B：注销 handler 防旧 session 闭包残留（bridge 侧 pending
+      // 保留——新 session handler 注册后仍回放 fatesky 最近开关状态）。
+      onPushSettings(null);
     };
   }, [storage, pds, session, refreshPushState]);
 

@@ -62,6 +62,12 @@ export class PushRegistrationManager {
   onStatusChanged: (() => void) | null = null;
   // r8.1：最近一次 verify 激活成功的时间戳（用于识别「验证 push 抢跑」竞态）
   private lastVerifiedAt = 0;
+  // r9 B4（需求 B4 收敛屏障）：sync 代际计数。disable() 入口自增使所有在途
+  // syncInner 的检查点失效——OFF 后在途 sync 不得回写 secret/subscription/
+  // status/lastSyncedTokens，也不得继续注册。enable() 不自增（快速 OFF→ON
+  // 时新 ON 的 sync 不被旧 OFF 误杀）；新 ON 与旧 OFF 清理的互斥由 disable()
+  // 网络清理的「执行时重读本地状态」守卫负责（见 disable 注释）。
+  private syncGeneration = 0;
 
   constructor(params: {
     storage: DmeStorage;
@@ -127,9 +133,21 @@ export class PushRegistrationManager {
   /**
    * 关闭推送（r8.1：与 enable 对称）——立即清本地状态让开关即时关闭，
    * 注销/退订的网络请求后台执行（best-effort）。
+   * r9 B4：入口自增 generation 作废在途 sync + 清 debounce timer（原实现
+   * 未清，OFF 后旧 timer 仍会触发一次 sync）；网络清理拆分——
+   *   - secret && endpoint：服务端 unregister；
+   *   - 只要有 endpoint（无论有无 secret）：委托退订（防泄漏 fatesky refcount）；
+   * 且执行前重读本地状态：若 OFF 后又发生了新 ON（本地已有新 secret /
+   * 新订阅缓存），整体跳过网络清理，避免误删新注册与新浏览器订阅
+   * （r9 必改②；残留窗口最坏经 410→404 重注册自愈）。
    */
   async disable(): Promise<void> {
+    this.syncGeneration++;
     await this.storage.putRaw(KEY_ENABLED, 'false');
+    if (this.syncTimer !== null) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
     const secret = (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
     let endpoint: string | null = this.cachedEndpoint;
     const subRaw = await this.storage.getRaw(KEY_SUBSCRIPTION);
@@ -149,11 +167,21 @@ export class PushRegistrationManager {
     this.pendingRetryCount = 0;
     this.cachedSecret = null;
     this.cachedEndpoint = null;
-    if (secret && endpoint) {
-      const did = this.getDid();
+    if (!secret && !endpoint) return;
+
+    // 执行时重读守卫：本地已有新 secret（新 ON 已注册回写）→ 整体跳过。
+    const liveSecret = (await this.storage.getRaw(KEY_SECRET)) ?? this.cachedSecret;
+    if (liveSecret) {
+      console.log('[dme:push] disable cleanup skipped: re-enabled before cleanup');
+      return;
+    }
+    const did = this.getDid();
+    if (secret) {
       void this.pds.unregisterPush(secret).catch((err) => {
         console.warn('[dme:push] unregister failed:', err);
       });
+    }
+    if (endpoint) {
       void this.transport.unsubscribe(endpoint, did).catch((err) => {
         console.warn('[dme:push] transport unsubscribe failed:', err);
       });
@@ -211,13 +239,29 @@ export class PushRegistrationManager {
     }
   }
 
+  /**
+   * r9 B4 不变式：syncInner 捕获代际后，**每个 await 之后、任何副作用
+   * （存储写、状态字段赋值、网络动作）之前**检查代际——disable() 已把
+   * generation 自增，失效即 return：不回写 secret/subscription/status/
+   * lastSyncedTokens/cachedSecret/cachedEndpoint，不继续订阅与注册。
+   * 检查点清单（与代码逐点对应）：isEnabled 后 / computeTokenSet 后 /
+   * getStatus 后（pending 节流写点前）/ getLiveSubscription 后（PREV_ENDPOINT
+   * 写点前）/ getPushVapid 后（subscribe 前）/ subscribe 后（SUBSCRIPTION
+   * 写点前）/ 读 secret 后（registerPush 前）/ registerPush 响应后（404
+   * 分支写点、PREV_ENDPOINT 清理、SECRET 写点、setStatus 等全部写点前）。
+   */
   private async syncInner(force: boolean): Promise<void> {
+    const gen = this.syncGeneration;
+    const stale = (): boolean => gen !== this.syncGeneration;
     {
       if (!(await this.isEnabled())) return;
+      if (stale()) return;
 
       const poller = this.getPoller();
       const tokens = await this.computeTokenSet(poller);
+      if (stale()) return;
       const status = await this.getStatus();
+      if (stale()) return;
 
       // pending 且集合相同：仍重 PUT（触发服务端重发验证 push），
       // 但受客户端节流（≤2 次/回合，间隔 ≥30s）；active 且集合相同 → 跳过。
@@ -251,6 +295,7 @@ export class PushRegistrationManager {
       const liveFn = this.transport.getLiveSubscription;
       if (sub && liveFn) {
         const live = await liveFn.call(this.transport).catch(() => null);
+        if (stale()) return;
         if (live && (live.endpoint !== sub.endpoint ||
             live.keys.p256dh !== sub.keys.p256dh || live.keys.auth !== sub.keys.auth)) {
           // Safari 静默换新订阅：以活订阅为准，旧 endpoint 供服务端免重验。
@@ -272,7 +317,9 @@ export class PushRegistrationManager {
           return; // 宿主未实现/超时退避中
         }
         const vapid = await this.pds.getPushVapid();
+        if (stale()) return;
         sub = await this.transport.subscribe(vapid.publicKey, this.getDid());
+        if (stale()) return;
         if (!sub) {
           if (this.transport.mode === 'embed') {
             this.embedSubscribeFailedUntil = Date.now() + EMBED_SUBSCRIBE_BACKOFF_MS;
@@ -288,6 +335,7 @@ export class PushRegistrationManager {
       // r8.2/r8.3：携带 previousEndpoint（订阅轮换/对账场景），服务端匹配
       // 即免重验接管新订阅。
       const secret = await this.storage.getRaw(KEY_SECRET);
+      if (stale()) return;
       const { status: httpStatus, data } = await this.pds.registerPush({
         registrationSecret: secret ?? undefined,
         tokens,
@@ -295,11 +343,14 @@ export class PushRegistrationManager {
         previousEndpoint,
         keys: sub.keys,
       });
+      if (stale()) return;
 
       if (httpStatus === 404) {
         // pending 已过期（r7）：清 secret 以无 secret 重新注册。
         // r8（review medium7）：直接走 syncInner 绕过 syncing 守卫，
         // 否则重注册会被自己吞掉、只能等下一次外部触发。
+        // r9 B4：递归前重新检查代际——递归 syncInner 内部自行捕获新代际。
+        if (stale()) return;
         await this.storage.deleteRaw(KEY_SECRET);
         await this.storage.deleteRaw(KEY_PREV_ENDPOINT);
         await this.setStatus(null);
@@ -384,6 +435,12 @@ export class PushRegistrationManager {
     try {
       const { status, data } = await this.pds.verifyPush(secret, nonce);
       if (status === 200 && data.status === 'active') {
+        // r9 必改③（纵深防御）：OFF 后 verify 迟到不得回写 status——disable()
+        // 已删 secret，正常走不到这里；本检查防 secret 删除与网络响应交错。
+        if (!(await this.isEnabled())) {
+          console.warn('[dme:push] verify arrived after disable, ignore');
+          return;
+        }
         this.lastVerifiedAt = Date.now();
         await this.setStatus('active');
         this.pendingRetryCount = 0;

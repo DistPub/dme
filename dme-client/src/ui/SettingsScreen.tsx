@@ -8,6 +8,7 @@ import { ScreenBackground } from './ScreenBackground';
 import { useApp } from '../state/AppContext';
 import { DEFAULT_APPVIEW_PROXY, DME_SERVER_URL, DEFAULT_DME_GATEWAY_URL } from '../config';
 import { DEFAULT_GREETING_TEXT } from '../storage/db';
+import { isEmbedContext } from '../embed/protocol';
 import type { RootStackParamList } from '../types/navigation';
 import { useI18n } from '../i18n/I18nContext';
 import { LANGUAGES } from '../i18n/translations';
@@ -469,8 +470,11 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
           />
         </View>
 
-        {/* Web Push（仅 web；原生不走 web push） */}
-        {Platform.OS === 'web' ? (
+        {/* Web Push（仅 standalone web；原生不走 web push。r9 需求 C：embed
+            模式下 fatesky 设置页主开关是唯一事实源，整个区块隐藏——开关、
+            hint、pending/retry 都不显示，避免形成第二套设置语义；仅隐藏 UI，
+            AppContext 内部状态同步照常） */}
+        {Platform.OS === 'web' && !isEmbedContext() ? (
           <View>
             <View style={styles.switchRow}>
               <Text style={styles.label}>{t('settings.push')}</Text>

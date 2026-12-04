@@ -295,6 +295,9 @@ export const zh: Record<string, string> = {
   'dmsettings.blockUser': '屏蔽用户',
   'dmsettings.unblockUser': '取消屏蔽',
   'dmsettings.blockModalMessage': '屏蔽 {name}？屏蔽后将不再接收该用户的消息。',
+  'dmsettings.requestRescue': '请求救援',
+  'dmsettings.requestRescueConfirm': '向对方发送救援标记？对方确认后将重建私聊会话，用于修复互相收不到消息的会话分叉。',
+  'dmsettings.rescueSent': '救援标记已发送，等待对方接受后重建会话。',
 
   // blocklist
   'blocklist.title': '屏蔽列表',
@@ -638,6 +641,9 @@ export const en: Record<string, string> = {
   'dmsettings.blockUser': 'Block user',
   'dmsettings.unblockUser': 'Unblock',
   'dmsettings.blockModalMessage': 'Block {name}? You will no longer receive their messages.',
+  'dmsettings.requestRescue': 'Request rescue',
+  'dmsettings.requestRescueConfirm': 'Send a rescue marker to this contact? Once they accept, the chat session will be rebuilt to fix a forked conversation where messages are not getting through.',
+  'dmsettings.rescueSent': 'Rescue marker sent. Waiting for the other side to accept and rebuild the session.',
 
   // blocklist
   'blocklist.title': 'Block List',

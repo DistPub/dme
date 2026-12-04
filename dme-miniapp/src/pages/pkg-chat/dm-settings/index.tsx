@@ -27,7 +27,7 @@ export default function DmSettingsPage(): React.JSX.Element {
   const router = useRouter();
   const friendDid = router.params.friendDid ? decodeURIComponent(router.params.friendDid) : '';
 
-  const { session, pds, blockList, blockMember, unblockMember } = useApp();
+  const { session, pds, blockList, blockMember, unblockMember, sendRescueHandshake } = useApp();
 
   const [profile, setProfile] = useState<FriendProfile>({
     handle: friendDid,
@@ -37,6 +37,10 @@ export default function DmSettingsPage(): React.JSX.Element {
   const [blockTarget, setBlockTarget] = useState<
     { did: string; displayName: string; handle: string } | null
   >(null);
+  // 主动救援（与 dme-client 同步 2026-12-04）：不再只依赖「断联 7 天」的
+  // 被动提示，用户可在聊天管理里主动发救援标记修复分叉会话
+  const [rescueConfirmVisible, setRescueConfirmVisible] = useState(false);
+  const [rescueSending, setRescueSending] = useState(false);
   const profileCacheRef = useRef<FriendProfile | null>(null);
 
   useWebTitle(profile.displayName || profile.handle || t('dmsettings.title'));
@@ -106,6 +110,23 @@ export default function DmSettingsPage(): React.JSX.Element {
     setBlockTarget(null);
   }, [blockTarget, blockMember]);
 
+  const confirmSendRescue = useCallback((): void => {
+    setRescueConfirmVisible(false);
+    if (rescueSending) return;
+    setRescueSending(true);
+    // 失败必须可见（与 chat-view 救援提示一致）：静默吞掉会让用户以为
+    // 标记已留下，实际对方永远收不到
+    sendRescueHandshake(friendDid)
+      .then(() => {
+        Taro.showToast({ title: t('dmsettings.rescueSent'), icon: 'none', duration: 3000 });
+      })
+      .catch((err: unknown) => {
+        console.error('sendRescueHandshake failed:', err);
+        Taro.showToast({ title: t('chatview.rescueSendFailed'), icon: 'none', duration: 3000 });
+      })
+      .finally(() => setRescueSending(false));
+  }, [sendRescueHandshake, friendDid, rescueSending, t]);
+
   return (
     <View className="dmsettings">
       <View className="dmsettings__card">
@@ -134,6 +155,13 @@ export default function DmSettingsPage(): React.JSX.Element {
           onClick={onToggleBlock}
         >
           {isBlocked ? t('dmsettings.unblockUser') : t('dmsettings.blockUser')}
+        </Button>
+        <Button
+          className="dmsettings__btn dmsettings__btn--danger"
+          disabled={rescueSending}
+          onClick={() => setRescueConfirmVisible(true)}
+        >
+          {t('dmsettings.requestRescue')}
         </Button>
         <Button
           className="dmsettings__btn"
@@ -168,6 +196,30 @@ export default function DmSettingsPage(): React.JSX.Element {
                 onClick={() => void confirmBlock()}
               >
                 {t('dmsettings.blockUser')}
+              </Button>
+            </View>
+          </View>
+        </>
+      ) : null}
+
+      {rescueConfirmVisible ? (
+        <>
+          <View className="dmsettings__modalMask" onClick={() => setRescueConfirmVisible(false)} />
+          <View className="dmsettings__modalCard">
+            <Text className="dmsettings__modalTitle">{t('dmsettings.requestRescue')}</Text>
+            <Text className="dmsettings__modalMessage">
+              {t('dmsettings.requestRescueConfirm')}
+            </Text>
+            <View className="dmsettings__modalButtons">
+              <Button className="dmsettings__modalBtn" onClick={() => setRescueConfirmVisible(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                className="dmsettings__modalBtn dmsettings__modalBtn--danger"
+                disabled={rescueSending}
+                onClick={confirmSendRescue}
+              >
+                {t('dmsettings.requestRescue')}
               </Button>
             </View>
           </View>

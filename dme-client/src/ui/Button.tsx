@@ -13,7 +13,7 @@ export interface ButtonProps {
   label: string;
   onPress: () => void;
   onPressIn?: () => void;
-  variant?: 'primary' | 'secondary';
+  variant?: 'primary' | 'secondary' | 'danger';
   disabled?: boolean;
   style?: ViewStyle;
 }
@@ -33,7 +33,11 @@ export function Button({
       disabled={disabled}
       style={({ pressed }) => [
         styles.base,
-        variant === 'primary' ? styles.primary : styles.secondary,
+        variant === 'primary'
+          ? styles.primary
+          : variant === 'danger'
+            ? styles.danger
+            : styles.secondary,
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
         style ?? { flex: 1, height: 48 },
@@ -44,9 +48,9 @@ export function Button({
           styles.label,
           disabled
             ? styles.labelDisabled
-            : variant === 'primary'
-              ? styles.labelPrimary
-              : styles.labelSecondary,
+            : variant === 'secondary'
+              ? styles.labelSecondary
+              : styles.labelPrimary,
         ]}
         numberOfLines={1}
       >
@@ -67,6 +71,9 @@ const styles = StyleSheet.create({
   },
   secondary: {
     backgroundColor: theme.colors.surface,
+  },
+  danger: {
+    backgroundColor: theme.colors.error,
   },
   disabled: {
     backgroundColor: theme.colors.border,

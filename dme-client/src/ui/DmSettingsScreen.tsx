@@ -7,6 +7,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Modal,
   StyleSheet,
   Text,
@@ -51,6 +52,10 @@ export function DmSettingsScreen(): React.JSX.Element {
   const [blockTarget, setBlockTarget] = useState<
     { did: string; displayName: string; handle: string } | null
   >(null);
+  // 主动救援（2026-12-04）：不再只依赖「断联 7 天」的被动提示，
+  // 用户可在聊天管理里主动发救援标记修复分叉会话
+  const [rescueConfirmVisible, setRescueConfirmVisible] = useState(false);
+  const [rescueSending, setRescueSending] = useState(false);
   const profileCacheRef = useRef<FriendProfile | null>(null);
 
   const resolveProfile = useCallback(async (did: string): Promise<FriendProfile> => {
@@ -135,6 +140,24 @@ export function DmSettingsScreen(): React.JSX.Element {
     );
   }, [app, friendDid]);
 
+  const confirmSendRescue = useCallback((): void => {
+    setRescueConfirmVisible(false);
+    if (rescueSending) return;
+    setRescueSending(true);
+    // 失败必须可见（与 ChatView 救援提示一致）：静默吞掉会让用户以为
+    // 标记已留下，实际对方永远收不到
+    app
+      .sendRescueHandshake(friendDid)
+      .then(() => {
+        Alert.alert(t('dmsettings.title'), t('dmsettings.rescueSent'));
+      })
+      .catch((err: unknown) => {
+        console.error('sendRescueHandshake failed:', err);
+        Alert.alert(t('dmsettings.title'), t('chatview.rescueSendFailed'));
+      })
+      .finally(() => setRescueSending(false));
+  }, [app, friendDid, rescueSending, t]);
+
   const displayName = profile.displayName || profile.handle || friendDid;
 
   useWebTitle(t('dmsettings.title'));
@@ -214,6 +237,16 @@ export function DmSettingsScreen(): React.JSX.Element {
             style={styles.fullButton}
           />
         )}
+
+        {/* 主动请求救援（红色，2026-12-04）：会话分叉/互相收不到消息时，
+            不必等「断联 7 天」被动提示，直接发起救援握手重建会话 */}
+        <Button
+          label={t('dmsettings.requestRescue')}
+          onPress={() => setRescueConfirmVisible(true)}
+          variant="danger"
+          disabled={rescueSending}
+          style={styles.fullButton}
+        />
       </View>
 
       {/* 屏蔽确认模态 */}
@@ -250,6 +283,42 @@ export function DmSettingsScreen(): React.JSX.Element {
                 label={t('common.block')}
                 onPress={confirmBlock}
                 variant="primary"
+                style={styles.modalBtn}
+              />
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* 请求救援确认模态 */}
+      <Modal
+        visible={rescueConfirmVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRescueConfirmVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalOverlay}
+          activeOpacity={1}
+          onPress={() => setRescueConfirmVisible(false)}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>{t('dmsettings.requestRescue')}</Text>
+            <Text style={styles.modalMessage}>
+              {t('dmsettings.requestRescueConfirm')}
+            </Text>
+            <View style={styles.modalButtons}>
+              <Button
+                label={t('common.cancel')}
+                onPress={() => setRescueConfirmVisible(false)}
+                variant="secondary"
+                style={styles.modalBtn}
+              />
+              <Button
+                label={t('dmsettings.requestRescue')}
+                onPress={confirmSendRescue}
+                variant="danger"
+                disabled={rescueSending}
                 style={styles.modalBtn}
               />
             </View>

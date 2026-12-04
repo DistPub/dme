@@ -661,15 +661,32 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
     envelope: DmeEnvelope,
     wakeGroupId?: string,
     extraTokens?: string[],
-  ): Promise<void> => {
+    rkey?: string,
+  ): Promise<{ uri: string; cid: string }> => {
     const pdsInstance = pdsRef.current;
     if (!pdsInstance) throw new Error('sendEnvelope: pds not ready');
     const sender = pushSenderRef.current;
     if (sender && wakeGroupId) {
-      await sender.sendEnvelopeWithWake(pdsInstance, pollerRef.current, envelope, wakeGroupId, extraTokens);
-    } else {
-      await pdsInstance.createEnvelope(envelope);
+      return sender.sendEnvelopeWithWake(pdsInstance, pollerRef.current, envelope, wakeGroupId, extraTokens, rkey);
     }
+    return pdsInstance.createEnvelope(envelope, rkey);
+  }, []);
+
+  // 索引验证（2026-12-04）：commit wrapper 是关键消息，dme-server 消费者无
+  // cursor，重启/掉线期间的事件永久丢失 → 未索引 = 对端永远追不上（实测
+  // 双向静默分叉事故）。轮换/踢人/拉人/退群 commit 写 PDS 后共用此验证。
+  const verifyEnvelopeIndexed = useCallback(async (queueId: string): Promise<boolean> => {
+    try {
+      const list = await pdsRef.current!.batchGetEnvelopes([queueId]);
+      return list.some((e) => e.queueId === queueId);
+    } catch (err) {
+      console.warn('[dme:commit-delivery] index verify query failed:', err);
+      return false;
+    }
+  }, []);
+
+  const deleteEnvelopeRecord = useCallback((rkey: string): Promise<void> => {
+    return pdsRef.current!.deleteEnvelope(rkey);
   }, []);
 
   const enablePush = useCallback(async (): Promise<void> => {
@@ -1700,19 +1717,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           return result;
         });
       },
-      // 索引验证（2026-12-04）：commit wrapper 是关键消息，dme-server 消费者
-      // 无 cursor，重启/掉线期间的事件永久丢失。写 PDS 后按 5s 固定间隔查
-      // dme.batch.get，未命中 → 删记录同 rkey 重写（重新产生 create 事件）。
-      verifyEnvelopeIndexed: async (queueId) => {
-        try {
-          const list = await pdsRef.current!.batchGetEnvelopes([queueId]);
-          return list.some((e) => e.queueId === queueId);
-        } catch (err) {
-          console.warn('[dme:rotation] index verify query failed:', err);
-          return false;
-        }
-      },
-      deleteEnvelope: (rkey) => pdsRef.current!.deleteEnvelope(rkey),
+      // 索引验证（2026-12-04）：与踢人/拉人/退群 commit 共用同一套验证助手
+      verifyEnvelopeIndexed,
+      deleteEnvelope: deleteEnvelopeRecord,
       getIntervalMs: () => storage.getKeyRotationIntervalMs(),
       getLastRotationAt: (groupId) => storage.getLastRotationAt(groupId),
       setLastRotationAt: (groupId, ts) => storage.setLastRotationAt(groupId, ts),
@@ -1752,7 +1759,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       },
     };
     maybeRotateGroups(deps);
-  }, [session, storage, pds, poller, identityKeys, triggerBackupAfterAdvance]);
+  }, [session, storage, pds, poller, identityKeys, triggerBackupAfterAdvance, verifyEnvelopeIndexed, deleteEnvelopeRecord]);
 
   // runRotationCheck 依赖在它之后定义的 backupIdentity 之前就绪即可；
   // setKeyRotationIntervalMs 经 ref 调用，避免声明顺序循环
@@ -3110,29 +3117,31 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           }
 
           if (poller) {
-            // 1v1 对端映射（2026-12-04 实测事故修复）：wrapper 里的
-            // commit.groupId 是**发送端**的会话 key——1v1 会话两端各自以
-            // 对端 did 为 key，发送端写的是收端自己的 did；收端按原值
-            // getSession 必然 null → 整个应用 commit 的代码块被静默跳过
-            // （不应用、不置标记、无横幅无日志），且 gen 游标已前移、
-            // wrapper 永不再被轮询 → 1v1 首次自动轮换即双向静默分叉。
-            // 群聊两端 groupId 一致不受影响；收端 1v1 的会话 key 恰为
-            // msg.senderDid（对端 did），按此兜底映射。
-            let sessionKey = commit.groupId;
-            let groupSession = poller.getSession(sessionKey);
-            if (!groupSession && commit.groupId !== msg.senderDid) {
-              const bySender = poller.getSession(msg.senderDid);
-              if (bySender) {
-                console.log(
-                  'handleIncomingMessage: group_commit remapped to 1v1 session key',
-                  commit.groupId,
-                  '->',
-                  msg.senderDid,
-                );
-                sessionKey = msg.senderDid;
-                groupSession = bySender;
-              }
+            // 会话 key 显式三分支（2026-12-04 实测事故修复，不走「查不到再
+            // 兜底」的回退）：msg.groupId 是 poller 解密这条信封用的本机会话
+            // 注册 key，拉取阶段就已明确群聊/私聊：
+            // ① 群空间 wrapper（群聊轮换/踢人/拉人）：ctx = 群会话，
+            //    commit.groupId = 群 id = msg.groupId → 应用到该群会话；
+            // ② 1v1 自己的轮换 wrapper：ctx = 1v1 会话，wrapper 里的
+            //    commit.groupId 是发送端的 1v1 key = 本机自己的 did → 应用到
+            //    本 1v1 会话（key = msg.groupId = 对端 did）。事故根因：此前
+            //    一律按 commit.groupId 查 → null → 整块静默跳过（不应用、
+            //    不置标记、无横幅无日志），gen 游标已前移、wrapper 永不再被
+            //    轮询 → 1v1 首次自动轮换即双向静默分叉；
+            // ③ 群 commit 的 1v1 扇出副本（建群/退群清理）：ctx = 1v1，
+            //    commit.groupId = 真实群 id → 应用到该群会话。
+            // 误判无害性：群 id（随机串）不可能等于 did，三分支互斥完备；
+            // GroupInfo 缺失时群 wrapper 会落到 ③，sessionKey 仍是群 id。
+            const ctxIsGroup = !!(await msgStorage.getGroupInfo(msg.groupId));
+            let sessionKey: string;
+            if (ctxIsGroup || commit.groupId === msg.groupId) {
+              sessionKey = msg.groupId;
+            } else if (commit.groupId === userDid) {
+              sessionKey = msg.groupId;
+            } else {
+              sessionKey = commit.groupId;
             }
+            const groupSession = poller.getSession(sessionKey);
             if (groupSession) {
               try {
                 const commitBytes = base64urlToBytes(commit.commitPayload);
@@ -4642,8 +4651,12 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         commitMessage,
         // r8：commit 信封用 pre-commit 状态加密（投进群 queueId 空间），wake
         // 必须带 pre-commit token；投递成功后全员 K=1（被踢者不再被后续消息唤醒）。
-        createEnvelope: (envelope) =>
-          sendEnvelope(envelope, groupId, [preCommitWakeToken]),
+        // 索引验证（2026-12-04）：5s 固定间隔，未命中删记录同 rkey 重写，
+        // 最终失败抛错 → 下方 catch 回滚内存态 + 释放宣言。
+        createEnvelope: (envelope, rkey) =>
+          sendEnvelope(envelope, groupId, [preCommitWakeToken], rkey),
+        verifyIndexed: verifyEnvelopeIndexed,
+        deleteEnvelope: deleteEnvelopeRecord,
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });
@@ -4792,11 +4805,14 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         commitMessage,
         // r8：commit 信封用 pre-commit 状态加密，wake 带 pre-commit token；
         // 投递成功即滚动 wake 历史（本机 commit 不经本机 poller）。
-        createEnvelope: (envelope) =>
-          sendEnvelope(envelope, groupId, [preCommitWakeToken]).then((result) => {
+        // 索引验证（2026-12-04）：与轮换/踢人 commit 共用同一套验证。
+        createEnvelope: (envelope, rkey) =>
+          sendEnvelope(envelope, groupId, [preCommitWakeToken], rkey).then((result) => {
             pushSenderRef.current?.onSessionAdvanced(groupId, preCommitWakeToken);
             return result;
           }),
+        verifyIndexed: verifyEnvelopeIndexed,
+        deleteEnvelope: deleteEnvelopeRecord,
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });

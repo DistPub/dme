@@ -18,17 +18,44 @@ import type { DmeEnvelope } from '../protocol/types';
  * 与 dme-client 同名实现一致（group-fork-plan.md 3.1）：groupSeq/parentQueueId
  * 携带在信封明文上，返回投递成功的 queueId 供调用方写回谱系账本。
  *
+ * 索引验证（与 dme-client 同步 2026-12-04）：commit 是关键消息，Jetstream
+ * 消费者无 cursor（dme-server 重启/掉线期间事件永久丢失），未索引的 wrapper
+ * 会让对端永远追不上 → 双向静默分叉（2026-12-04 实测事故）。提供
+ * verifyIndexed + deleteEnvelope 时启用：固定 5s 间隔验证，未命中则删记录
+ * 同 rkey 重写（内容不变，只为重新产生 create 事件——server 只消费 create），
+ * 最终仍失败删除残留记录并抛错，由调用方按投递失败回滚。
+ *
  * @param groupSeq 谱系账本预留的 per-group commit 序号（经
  *   storage.reserveGroupCommit 取得）；缺省 = 不携带（旧客户端兼容）。
  * @param parentQueueId 谱系链上一条 commit 的 queueId（P1 仅记录不判定）。
+ * @param verifyIndexed 可选：验证信封已被 dme-server 索引（batch.get 命中）。
+ * @param deleteEnvelope 可选：按 rkey 删除本账号 PDS 信封记录。
  */
+export const COMMIT_INDEX_VERIFY_DELAY_MS = 5000;
+export const COMMIT_INDEX_VERIFY_MAX_ATTEMPTS = 3;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+function rkeyFromUri(uri: string | null | undefined): string | null {
+  if (!uri) return null;
+  var parts = uri.split('/');
+  var last = parts[parts.length - 1];
+  return last || null;
+}
+
 export async function deliverCommitViaGroupSpace(params: {
   preCommitStateSerialized: string;
   groupId: string;
   commitMessage: Uint8Array;
-  createEnvelope: (envelope: DmeEnvelope) => Promise<unknown>;
+  createEnvelope: (envelope: DmeEnvelope, rkey?: string) => Promise<{ uri?: string } | void>;
   groupSeq?: number;
   parentQueueId?: string | null;
+  verifyIndexed?: (queueId: string) => Promise<boolean>;
+  deleteEnvelope?: (rkey: string) => Promise<void>;
 }): Promise<{ queueId: string }> {
   const impl = await getNobleMlsImpl();
   const snapshot = await MlsSession.deserialize(
@@ -53,6 +80,49 @@ export async function deliverCommitViaGroupSpace(params: {
     ...(params.groupSeq !== undefined ? { groupSeq: params.groupSeq } : {}),
     ...(params.parentQueueId ? { parentQueueId: params.parentQueueId } : {}),
   };
-  await params.createEnvelope(envelope);
+  const written = await params.createEnvelope(envelope);
+  const rkey = rkeyFromUri(written ? written.uri : null);
+
+  if (params.verifyIndexed && params.deleteEnvelope && rkey) {
+    for (var attempt = 1; attempt <= COMMIT_INDEX_VERIFY_MAX_ATTEMPTS; attempt++) {
+      await sleepMs(COMMIT_INDEX_VERIFY_DELAY_MS);
+      var indexed = false;
+      try {
+        indexed = await params.verifyIndexed(envelope.queueId);
+      } catch (err) {
+        console.warn('[dme:commit-delivery] index verify query failed:', err);
+        indexed = false;
+      }
+      if (indexed) {
+        if (attempt > 1) {
+          console.log('[dme:commit-delivery] envelope indexed after rewrite', envelope.queueId);
+        }
+        return { queueId: envelope.queueId };
+      }
+      console.warn(
+        '[dme:commit-delivery] commit envelope not indexed by dme-server (attempt ' +
+          attempt + '/' + COMMIT_INDEX_VERIFY_MAX_ATTEMPTS + ')',
+        envelope.queueId,
+      );
+      if (attempt < COMMIT_INDEX_VERIFY_MAX_ATTEMPTS) {
+        try {
+          await params.deleteEnvelope(rkey);
+        } catch (delErr) {
+          console.warn('[dme:commit-delivery] delete before rewrite failed (continuing):', delErr);
+        }
+        await params.createEnvelope(envelope, rkey);
+      }
+    }
+    try {
+      await params.deleteEnvelope(rkey);
+    } catch (cleanupErr) {
+      console.warn('[dme:commit-delivery] cleanup delete failed:', cleanupErr);
+    }
+    throw new Error(
+      'commit envelope not indexed by dme-server after ' +
+        COMMIT_INDEX_VERIFY_MAX_ATTEMPTS + ' attempts: ' + envelope.queueId,
+    );
+  }
+
   return { queueId: envelope.queueId };
 }

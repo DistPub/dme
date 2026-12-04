@@ -181,13 +181,16 @@ export class DmePds {
   /**
    * 写入一条 dme.queue.envelope 记录（消息经 Jetstream 被 dme-server 消费）。
    */
-  async createEnvelope(env: DmeEnvelope): Promise<CreateRecordResult> {
+  async createEnvelope(env: DmeEnvelope, rkey?: string): Promise<CreateRecordResult> {
     const repo = this.session.did;
+    // rkey 可选（与 dme-client 同步，2026-12-04）：commit 索引验证失败后的
+    // 「删记录同 rkey 重写」路径使用，保证 queueId → rkey 映射不变。
     const result = await this.authedPost<{ uri: string; cid: string }>(
       joinUrl(this.session.pdsUrlStr, 'xrpc/com.atproto.repo.createRecord'),
       {
         repo,
         collection: DME_ENVELOPE_NSID,
+        ...(rkey ? { rkey } : {}),
         record: {
           $type: DME_ENVELOPE_NSID,
           queueId: env.queueId,
@@ -217,6 +220,27 @@ export class DmePds {
       { headers },
     );
     return data.envelopes ?? [];
+  }
+
+  /**
+   * 删除本账号 PDS 上的信封记录（按 rkey，与 dme-client 同步 2026-12-04）。
+   * 用于 commit 索引验证失败后的删记录重写（重新产生 create 事件）。
+   * 记录不存在（404/400）视为已删除，静默返回；其余错误抛出。
+   */
+  async deleteEnvelope(rkey: string): Promise<void> {
+    try {
+      await this.authedPost(
+        joinUrl(this.session.pdsUrlStr, 'xrpc/com.atproto.repo.deleteRecord'),
+        {
+          repo: this.session.did,
+          collection: DME_ENVELOPE_NSID,
+          rkey,
+        },
+      );
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 404)) return;
+      throw err;
+    }
   }
 
   /**

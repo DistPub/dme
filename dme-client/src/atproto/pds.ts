@@ -87,11 +87,15 @@ export class DmePds {
 
   /**
    * 写入 dme.queue.envelope 记录到 Alice 的 Bluesky PDS。
+   * rkey 可选：commit 索引验证失败后的「删记录同 rkey 重写」路径使用，
+   * 保证重写后 queueId → rkey 映射不变（内容也不变，只为重新产生
+   * Jetstream create 事件供 dme-server 消费——consumer 只认 create）。
    */
-  async createEnvelope(env: DmeEnvelope): Promise<CreateRecordResult> {
+  async createEnvelope(env: DmeEnvelope, rkey?: string): Promise<CreateRecordResult> {
     const result = await this.agent.com.atproto.repo.createRecord({
       repo: this.agent.assertDid,
       collection: DME_ENVELOPE_NSID,
+      ...(rkey ? { rkey } : {}),
       record: {
         $type: DME_ENVELOPE_NSID,
         queueId: env.queueId,
@@ -131,6 +135,25 @@ export class DmePds {
 
     const data = (await response.json()) as BatchGetResponse;
     return data.envelopes;
+  }
+
+  /**
+   * 删除本账号 PDS 上的信封记录（按 rkey）。
+   * 用于 commit 索引验证失败后的删记录重写（重新产生 create 事件）。
+   * 记录不存在（404/400）视为已删除，静默返回；其余错误抛出。
+   */
+  async deleteEnvelope(rkey: string): Promise<void> {
+    try {
+      await this.agent.com.atproto.repo.deleteRecord({
+        repo: this.agent.assertDid,
+        collection: DME_ENVELOPE_NSID,
+        rkey,
+      });
+    } catch (err) {
+      const status = (err as { status?: unknown }).status;
+      if (status === 400 || status === 404) return;
+      throw err;
+    }
   }
 
   // -----------------------------------------------------------------------

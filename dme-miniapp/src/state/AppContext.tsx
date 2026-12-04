@@ -1555,10 +1555,10 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         activePoller.addSession(groupId, restored);
       },
       putMlsSession: (groupId, serialized) => activeStorage.putMlsSession(groupId, serialized),
-      createEnvelope: (envelope, groupId, extra) => {
+      createEnvelope: (envelope, groupId, extra, rkey) => {
         const send = wakeSenderRef.current
-          ? wakeSenderRef.current.sendEnvelopeWithWake(pdsRef.current!, pollerRef.current, envelope, groupId, extra)
-          : pdsRef.current!.createEnvelope(envelope);
+          ? wakeSenderRef.current.sendEnvelopeWithWake(pdsRef.current!, pollerRef.current, envelope, groupId, extra, rkey)
+          : pdsRef.current!.createEnvelope(envelope, rkey);
         // r8：rotation 的 pre-commit token 经 extra 传入——投递成功即滚动
         // wake 历史（本机 commit 不会被本机 poller 解出，必须在发送侧滚动）。
         return send.then((result) => {
@@ -1566,6 +1566,22 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
           return result;
         });
       },
+      // 索引验证（与 dme-client 同步 2026-12-04）：commit wrapper 是关键消息，
+      // dme-server 消费者无 cursor，重启/掉线期间的事件永久丢失。写 PDS 后按
+      // 5s 固定间隔查 dme.batch.get，未命中 → 删记录同 rkey 重写。
+      verifyEnvelopeIndexed: async (queueId) => {
+        try {
+          const list = await pdsRef.current!.batchGetEnvelopes([queueId]);
+          for (let i = 0; i < list.length; i++) {
+            if (list[i].queueId === queueId) return true;
+          }
+          return false;
+        } catch (verifyErr) {
+          console.warn('[dme:rotation] index verify query failed:', verifyErr);
+          return false;
+        }
+      },
+      deleteEnvelope: (rkey) => pdsRef.current!.deleteEnvelope(rkey),
       getIntervalMs: () => activeStorage.getKeyRotationIntervalMs(),
       getLastRotationAt: (groupId) => activeStorage.getLastRotationAt(groupId),
       setLastRotationAt: (groupId, ts) => activeStorage.setLastRotationAt(groupId, ts),
@@ -2826,23 +2842,44 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
             }
 
             if (poller) {
-              const groupSession = poller.getSession(commit.groupId);
+              // 1v1 对端映射（与 dme-client 同步，2026-12-04 实测事故修复）：
+              // wrapper 里的 commit.groupId 是**发送端**的会话 key——1v1 会话
+              // 两端各自以对端 did 为 key，发送端写的是收端自己的 did；收端按
+              // 原值 getSession 必然 null → 整个应用 commit 的代码块被静默跳过
+              // （不应用、不置标记、无横幅无日志），且 gen 游标已前移、wrapper
+              // 永不再被轮询 → 1v1 首次自动轮换即双向静默分叉。群聊两端
+              // groupId 一致不受影响；收端 1v1 的会话 key 恰为 msg.senderDid。
+              let sessionKey = commit.groupId;
+              let groupSession = poller.getSession(sessionKey);
+              if (!groupSession && commit.groupId !== msg.senderDid) {
+                const bySender = poller.getSession(msg.senderDid);
+                if (bySender) {
+                  console.log(
+                    'handleIncomingMessage: group_commit remapped to 1v1 session key',
+                    commit.groupId,
+                    '->',
+                    msg.senderDid,
+                  );
+                  sessionKey = msg.senderDid;
+                  groupSession = bySender;
+                }
+              }
               if (groupSession) {
                 try {
                   await groupSession.decrypt(base64urlToBytes(commit.commitPayload));
-                  await msgStorage.putMlsSession(commit.groupId, groupSession.serialize());
+                  await msgStorage.putMlsSession(sessionKey, groupSession.serialize());
                 } catch (err) {
                   console.error('handleIncomingMessage: 处理 group commit 失败', err);
                   if (msg.senderDid === userDid) {
                     // 同账号兄弟设备产生了本机无法应用的 commit（密钥轮换/多端推进）：
                     // 唯一恢复路径是恢复最新备份（key-rotation-plan.md 1.6 / 1.4）
-                    await msgStorage.setSessionIssue(commit.groupId, 'sibling-rotated');
-                    console.warn('[dme:rotation] 兄弟设备已推进会话', commit.groupId, '需恢复备份');
+                    await msgStorage.setSessionIssue(sessionKey, 'sibling-rotated');
+                    console.warn('[dme:rotation] 兄弟设备已推进会话', sessionKey, '需恢复备份');
                   } else {
                     // 普通成员的 commit 应用失败：会话已脱钩，需重新握手（1.4 desync 兑底）。
                     // 记录发送者 DID 供横幅「oo」展示（2026-10-20 与 dme-client 同步）
-                    await msgStorage.setSessionIssue(commit.groupId, 'desynced', msg.senderDid);
-                    console.warn('[dme:desync]', msg.senderDid, '的 commit 应用失败', commit.groupId);
+                    await msgStorage.setSessionIssue(sessionKey, 'desynced', msg.senderDid);
+                    console.warn('[dme:desync]', msg.senderDid, '的 commit 应用失败', sessionKey);
                   }
                 }
               }

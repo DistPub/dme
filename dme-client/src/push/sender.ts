@@ -113,9 +113,10 @@ export class WakeSender {
     envelope: DmeEnvelope,
     groupId?: string,
     extraTokens?: string[],
-  ): Promise<void> {
-    await pds.createEnvelope(envelope);
-    if (!groupId) return;
+    rkey?: string,
+  ): Promise<{ uri: string; cid: string }> {
+    const result = await pds.createEnvelope(envelope, rkey);
+    if (!groupId) return result;
 
     const tokens = this.wakeTokens(groupId, extraTokens);
     const timer = setTimeout(() => {
@@ -123,6 +124,7 @@ export class WakeSender {
       this.doWake(pds, poller, groupId, tokens);
     }, WAKE_DELAY_MS);
     this.pendingTimers.add(timer);
+    return result;
   }
 
   private async doWake(pds: DmePds, poller: DmePoller | null, groupId: string, baseTokens: string[]): Promise<void> {

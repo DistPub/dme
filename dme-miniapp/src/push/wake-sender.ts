@@ -96,10 +96,13 @@ export class WakeSender {
     envelope: DmeEnvelope,
     groupId?: string,
     extraTokens?: string[],
-  ): Promise<void> {
+    rkey?: string,
+  ): Promise<{ uri: string; cid: string }> {
     var self = this;
-    return pds.createEnvelope(envelope).then(function () {
-      if (!groupId) return;
+    // 透传 createEnvelope 结果与可选 rkey（与 dme-client 同步 2026-12-04：
+    // rotation 索引验证需要 rkey 做删记录同 rkey 重写）。
+    return pds.createEnvelope(envelope, rkey).then(function (result) {
+      if (!groupId) return result;
       var tokens: string[] = [];
       var pushToken = function (t?: string) {
         if (t && tokens.indexOf(t) < 0) tokens.push(t);
@@ -116,6 +119,7 @@ export class WakeSender {
         self.doWake(pds, poller, groupId, tokens);
       }, WAKE_DELAY_MS);
       self.pendingTimers[seqKey] = timer;
+      return result;
     });
   }
 

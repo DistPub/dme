@@ -26,6 +26,23 @@ import { getNobleMlsImpl } from '../crypto/mls-noble-kdf';
 import { bytesToBase64url } from '../crypto/utils';
 import type { DmeEnvelope } from '../protocol/types';
 
+/** 索引验证间隔（固定 5s，2026-12-04 用户拍板）。 */
+export const COMMIT_INDEX_VERIFY_DELAY_MS = 5_000;
+/** 验证重写最大尝试次数（首次写入 + 重写次数 = MAX_ATTEMPTS）。 */
+export const COMMIT_INDEX_VERIFY_MAX_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 从 at://did/collection/rkey 提取 rkey。 */
+function rkeyFromUri(uri: string | undefined | null): string | null {
+  if (!uri) return null;
+  const parts = uri.split('/');
+  const last = parts[parts.length - 1];
+  return last || null;
+}
+
 /**
  * 把一条已产生的 commit（调用方在产生 commit 前必须先 serialize 会话快照）
  * 包装成 group_commit 信封，用提交前状态加密后投进群的 queueId 空间。
@@ -37,15 +54,27 @@ import type { DmeEnvelope } from '../protocol/types';
  * @param groupSeq 谱系账本预留的 per-group commit 序号（group-fork-plan.md 3.1，
  *   调用方经 storage.reserveGroupCommit 取得）；缺省 = 不携带（旧客户端兼容）。
  * @param parentQueueId 谱系链上一条 commit 的 queueId（P1 仅记录不判定）。
+ * @param verifyIndexed 可选：验证信封已被 dme-server 索引（dme.batch.get 命中）。
+ *   提供 verifyIndexed + deleteEnvelope 时启用「索引验证 + 删记录同 rkey 重写」：
+ *   commit 是关键消息，Jetstream 消费者无 cursor（重启/掉线期间事件永久丢失），
+ *   未索引的 wrapper 会让对端永远追不上 → 双向静默分叉（2026-12-04 实测事故）。
+ *   重写内容与 rkey 完全不变，只为重新产生 Jetstream create 事件
+ *   （dme-server consumer 只消费 create，update/delete 不入库）。
+ * @param deleteEnvelope 可选：按 rkey 删除本账号 PDS 信封记录（重写前置步骤）。
  * @returns 投递成功的信封 queueId（调用方写回谱系账本）。
  */
 export async function deliverCommitViaGroupSpace(params: {
   preCommitStateSerialized: string;
   groupId: string;
   commitMessage: Uint8Array;
-  createEnvelope: (envelope: DmeEnvelope) => Promise<unknown>;
+  createEnvelope: (
+    envelope: DmeEnvelope,
+    rkey?: string,
+  ) => Promise<{ uri?: string } | void>;
   groupSeq?: number;
   parentQueueId?: string | null;
+  verifyIndexed?: (queueId: string) => Promise<boolean>;
+  deleteEnvelope?: (rkey: string) => Promise<void>;
 }): Promise<{ queueId: string }> {
   const impl = await getNobleMlsImpl();
   const snapshot = await MlsSession.deserialize(
@@ -70,6 +99,52 @@ export async function deliverCommitViaGroupSpace(params: {
     ...(params.groupSeq !== undefined ? { groupSeq: params.groupSeq } : {}),
     ...(params.parentQueueId ? { parentQueueId: params.parentQueueId } : {}),
   };
-  await params.createEnvelope(envelope);
+  const written = await params.createEnvelope(envelope);
+  const rkey = rkeyFromUri(written?.uri);
+
+  // 索引验证：固定 5s 间隔，未命中则删记录同 rkey 重写（重新产生 create 事件）。
+  // 最终仍失败 → 删除残留记录并抛错：调用方（rotation）按投递失败回滚内存态、
+  // 释放宣言，绝不允许「本地已换代而 commit 未投出」的状态落盘。
+  if (params.verifyIndexed && params.deleteEnvelope && rkey) {
+    for (let attempt = 1; attempt <= COMMIT_INDEX_VERIFY_MAX_ATTEMPTS; attempt++) {
+      await sleep(COMMIT_INDEX_VERIFY_DELAY_MS);
+      let indexed = false;
+      try {
+        indexed = await params.verifyIndexed(envelope.queueId);
+      } catch (err) {
+        console.warn('[dme:commit-delivery] index verify query failed:', err);
+        indexed = false;
+      }
+      if (indexed) {
+        if (attempt > 1) {
+          console.log('[dme:commit-delivery] envelope indexed after rewrite', envelope.queueId);
+        }
+        return { queueId: envelope.queueId };
+      }
+      console.warn(
+        `[dme:commit-delivery] commit envelope not indexed by dme-server (attempt ${attempt}/${COMMIT_INDEX_VERIFY_MAX_ATTEMPTS})`,
+        envelope.queueId,
+      );
+      if (attempt < COMMIT_INDEX_VERIFY_MAX_ATTEMPTS) {
+        try {
+          await params.deleteEnvelope(rkey);
+        } catch (err) {
+          console.warn('[dme:commit-delivery] delete before rewrite failed (continuing):', err);
+        }
+        await params.createEnvelope(envelope, rkey);
+      }
+    }
+    // 残留记录尽力删除：验证彻底失败时本机将回滚，残留 wrapper 若日后被
+    // 索引，对端会应用一个本机已回滚的 commit，造成新一轮分叉。
+    try {
+      await params.deleteEnvelope(rkey);
+    } catch (err) {
+      console.warn('[dme:commit-delivery] cleanup delete failed:', err);
+    }
+    throw new Error(
+      `commit envelope not indexed by dme-server after ${COMMIT_INDEX_VERIFY_MAX_ATTEMPTS} attempts: ${envelope.queueId}`,
+    );
+  }
+
   return { queueId: envelope.queueId };
 }

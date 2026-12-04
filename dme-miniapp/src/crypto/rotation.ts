@@ -54,7 +54,16 @@ export interface RotationDeps {
   /** 回滚内存态：从序列化快照重建会话并重新挂到 poller。 */
   reloadSession(groupId: string, serialized: string): Promise<void>;
   putMlsSession(groupId: string, serialized: string): Promise<void>;
-  createEnvelope(envelope: DmeEnvelope, groupId: string, extraTokens?: string[]): Promise<unknown>;
+  createEnvelope(
+    envelope: DmeEnvelope,
+    groupId: string,
+    extraTokens?: string[],
+    rkey?: string,
+  ): Promise<{ uri?: string } | void>;
+  /** 验证信封已被 dme-server 索引（dme.batch.get 命中该 queueId = true，与 dme-client 同步）。 */
+  verifyEnvelopeIndexed(queueId: string): Promise<boolean>;
+  /** 按 rkey 删除本账号 PDS 信封记录（索引验证失败后的删+重写前置）。 */
+  deleteEnvelope(rkey: string): Promise<void>;
   getIntervalMs(): Promise<number>;
   getLastRotationAt(groupId: string): Promise<number>;
   setLastRotationAt(groupId: string, ts: number): Promise<void>;
@@ -221,7 +230,13 @@ async function rotateSession(groupId: string, deps: RotationDeps): Promise<void>
         preCommitStateSerialized: preCommitState,
         groupId,
         commitMessage,
-        createEnvelope: (envelope) => deps.createEnvelope(envelope, groupId, [preCommitWakeToken]),
+        // 索引验证（与 dme-client 同步 2026-12-04）：5s 固定间隔验证，
+        // 失败删记录同 rkey 重写，最终失败走下方 catch 回滚内存态 + 释放宣言，
+        // 绝不允许本地已换代而 commit 未投出。
+        createEnvelope: (envelope, rkey) =>
+          deps.createEnvelope(envelope, groupId, [preCommitWakeToken], rkey),
+        verifyIndexed: (queueId) => deps.verifyEnvelopeIndexed(queueId),
+        deleteEnvelope: (rkey) => deps.deleteEnvelope(rkey),
         groupSeq: seqMeta.seq,
         parentQueueId: seqMeta.parentQueueId,
       });

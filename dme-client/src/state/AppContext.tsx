@@ -3130,6 +3130,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
             //    轮询 → 1v1 首次自动轮换即双向静默分叉；
             // ③ 群 commit 的 1v1 扇出副本（建群/退群清理）：ctx = 1v1，
             //    commit.groupId = 真实群 id → 应用到该群会话。
+            // 同账号兄弟设备同样命中：发送端的兄弟端与发送端对本 1v1 的
+            // 会话 key 相同（都是对方 did）→ commit.groupId === msg.groupId
+            // 落 ①；接收端的兄弟端 → commit.groupId === userDid 落 ②。
             // 误判无害性：群 id（随机串）不可能等于 did，三分支互斥完备；
             // GroupInfo 缺失时群 wrapper 会落到 ③，sessionKey 仍是群 id。
             const ctxIsGroup = !!(await msgStorage.getGroupInfo(msg.groupId));
@@ -3345,56 +3348,60 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
                   // taken/stale 已置 sibling-rotated 提示恢复备份，fail-closed 静默放弃
                   const claimSeq = await acquireClaimForCommit(left.groupId, groupSession.getEpoch());
                   if (claimSeq === null) break;
+                  // Phase 1.0：先快照「提交前状态」——commit 包装信封必须用旧
+                  // epoch 加密，投进群自己的 queueId 空间（2026-12-04 改正：
+                  // 弃用 1v1 通道扇出——缺 1v1 会话的成员会被静默 continue
+                  // 漏投，且无索引验证、失败无法回滚）
+                  const preCommitState = groupSession.serialize();
+                  // r8：pre-commit wake token（此时刻 exporterSecret 仍是旧 epoch）
+                  const preCommitWakeToken = await deriveWakeToken(
+                    groupSession.getExporterSecret(),
+                    left.groupId,
+                    userDid,
+                  );
                   try {
                     const { commitMessage } = await groupSession.removeMember(leafIndex);
                     await msgStorage.putMlsSession(left.groupId, groupSession.serialize());
+
+                    // 谱系账本（group-fork-plan.md 3.1）：预留 per-group seq
+                    const seqMeta = await msgStorage.reserveGroupCommit(left.groupId);
+
+                    // 群空间投递（与踢人/拉人/轮换一致）+ 索引验证：5s 固定
+                    // 间隔，未命中删记录同 rkey 重写，最终失败抛错 → 下方
+                    // catch 回滚内存态 + 释放宣言
+                    const delivered = await deliverCommitViaGroupSpace({
+                      preCommitStateSerialized: preCommitState,
+                      groupId: left.groupId,
+                      commitMessage,
+                      createEnvelope: (envelope, rkey) =>
+                        sendEnvelope(envelope, left.groupId, [preCommitWakeToken], rkey),
+                      verifyIndexed: verifyEnvelopeIndexed,
+                      deleteEnvelope: deleteEnvelopeRecord,
+                      groupSeq: seqMeta.seq,
+                      parentQueueId: seqMeta.parentQueueId,
+                    });
+                    await msgStorage.appendGroupCommitQueueId(
+                      left.groupId,
+                      seqMeta.seq,
+                      delivered.queueId,
+                    );
+
                     // r8：群会话已减员推进 → wake 历史全员 K=1（不再唤醒已离开者）
                     pushSenderRef.current?.resetAfterShrink(left.groupId);
                     await msgStorage.setCommitSeq(claimSeq);
                     // 备份点：群主执行退群清理 commit，群会话状态推进，
                     // 立即联动备份（其他端恢复后才有含此次移除的新状态）
                     await triggerBackupAfterAdvance(`removeLeavingMember ${left.groupId}`);
-
-                    // 谱系账本（group-fork-plan.md 3.1）：1v1 扇出的同一逻辑
-                    // commit 共享同一 seq；每份副本 queueId 不同，逐份追加
-                    const seqMeta = await msgStorage.reserveGroupCommit(left.groupId);
-
-                    const commitMsg = {
-                      type: 'group_commit' as const,
-                      groupId: left.groupId,
-                      commitPayload: bytesToBase64url(commitMessage),
-                    };
-
-                    for (const member of existing.members) {
-                      if (member.did === userDid || member.did === left.memberDid) continue;
-                      const memberSession = poller.getSession(member.did);
-                      if (!memberSession) continue;
-
-                      const plaintextBytes = new TextEncoder().encode(JSON.stringify(commitMsg));
-                      const encResult = await memberSession.encrypt(plaintextBytes);
-                      await msgStorage.putMlsSession(member.did, memberSession.serialize());
-
-                      const envelope: DmeEnvelope = {
-                        $type: 'dme.queue.envelope',
-                        queueId: encResult.queueId,
-                        payload: bytesToBase64url(encResult.ciphertext),
-                        createdAt: new Date().toISOString(),
-                        messageType: 'application',
-                        groupSeq: seqMeta.seq,
-                        ...(seqMeta.parentQueueId ? { parentQueueId: seqMeta.parentQueueId } : {}),
-                      };
-                      await sendEnvelope(envelope, member.did);
-                      await msgStorage.appendGroupCommitQueueId(
-                        left.groupId,
-                        seqMeta.seq,
-                        encResult.queueId,
-                      );
-                    }
                   } catch (err) {
-                    // commit/投递失败：释放宣言避免虚高水位；本周期放弃，
-                    // 信封重放时下次处理自然重试
+                    // commit/投递失败（含索引验证最终失败）：从提交前快照
+                    // 回滚内存态与存储态、释放宣言——绝不允许「本地已换代
+                    // 而 commit 未投出」落盘（否则其他成员永远追不上）
+                    console.warn('removeLeavingMember: commit failed, rolling back', err);
+                    const impl = await getNobleMlsImpl();
+                    const rolledBack = await MlsSession.deserialize(preCommitState, impl);
+                    poller.addSession(left.groupId, rolledBack);
+                    await msgStorage.putMlsSession(left.groupId, preCommitState);
                     await releaseClaim();
-                    throw err;
                   }
                 }
               } catch (err) {

@@ -2862,6 +2862,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
               //    已前移、wrapper 永不再被轮询 → 双向静默分叉；
               // ③ 群 commit 的 1v1 扇出副本（建群/退群清理）：ctx = 1v1，
               //    commit.groupId = 真实群 id → 应用到该群会话。
+              // 同账号兄弟设备同样命中：发送端的兄弟端与发送端对本 1v1 的
+              // 会话 key 相同（都是对方 did）→ commit.groupId === msg.groupId
+              // 落 ①；接收端的兄弟端 → commit.groupId === userDid 落 ②。
               // 误判无害性：群 id（随机串）不可能等于 did，三分支互斥完备；
               // GroupInfo 缺失时群 wrapper 落到 ③，sessionKey 仍是群 id。
               const ctxIsGroup = !!(await msgStorage.getGroupInfo(msg.groupId));

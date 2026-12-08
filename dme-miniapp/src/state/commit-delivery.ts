@@ -13,6 +13,32 @@ import { MlsSession } from '../crypto/mls-session';
 import { getNobleMlsImpl } from '../crypto/mls-noble-kdf';
 import { bytesToBase64url } from '../crypto/utils';
 import type { DmeEnvelope } from '../protocol/types';
+import type { DmePoller } from '../poll/poller';
+import type { DmeStorage } from '../storage/db';
+
+/**
+ * 发送失败后的会话回滚（与 dme-client 同步 2026-12-08 generation 空洞事故修复）。
+ *
+ * 背景：encrypt() 后立即 putMlsSession 落盘（generation 已推进），随后才写
+ * PDS。写 PDS 失败时若只回滚本地消息记录，本叶 generation 已永久 +1 而对应
+ * 信封从不存在——此后每次发送都落在接收方轮询窗口之外，单向静默、无任何
+ * 报错（2026-12-07 web 端实测事故）。
+ *
+ * 用法：encrypt 前 serialize 快照；sendEnvelope 失败的 catch 里调用本函数。
+ * 与 rotation.ts / removeLeavingMember 的 preCommitState 回滚模式一致。
+ */
+export async function rollbackSessionToSnapshot(
+  groupId: string,
+  preEncryptState: string,
+  poller: Pick<DmePoller, 'addSession'>,
+  storage: Pick<DmeStorage, 'putMlsSession'>,
+): Promise<void> {
+  const impl = await getNobleMlsImpl();
+  const rolledBack = await MlsSession.deserialize(preEncryptState, impl);
+  poller.addSession(groupId, rolledBack);
+  await storage.putMlsSession(groupId, preEncryptState);
+  console.log('[dme:send] session rolled back to pre-encrypt snapshot after delivery failure', groupId);
+}
 
 /**
  * 与 dme-client 同名实现一致（group-fork-plan.md 3.1）：groupSeq/parentQueueId

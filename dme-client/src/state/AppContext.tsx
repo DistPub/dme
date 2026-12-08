@@ -33,7 +33,7 @@ import type { PendingWelcome, KeyPackagePoolEntry, StoredMessage } from '../stor
 import { generateIdentityKeys } from '../crypto/identity';
 import type { IdentityKeys } from '../crypto/identity';
 import { MlsSession } from '../crypto/mls-session';
-import { deliverCommitViaGroupSpace } from './commit-delivery';
+import { deliverCommitViaGroupSpace, rollbackSessionToSnapshot } from './commit-delivery';
 import { WakeSender } from '../push/sender';
 import { PushRegistrationManager } from '../push/registration';
 import { savePushTitles } from '../push/notification-titles';
@@ -3577,6 +3577,9 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     if (!mlsSession) throw new Error(`sendMessage: no MLS session for ${groupId}`);
 
     const plaintextBytes = new TextEncoder().encode(text);
+    // encrypt 前快照：投递失败时回滚 generation（2026-12-08 空洞事故修复，
+    // 否则失败一次游标永久 +1，后续发送落到对端轮询窗口外 → 单向静默）
+    const preEncryptState = mlsSession.serialize();
     const result = await mlsSession.encrypt(plaintextBytes);
 
     // Save updated session state
@@ -3606,6 +3609,13 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     } catch (err) {
       // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
       await storage.deleteMessage(groupId, msg.id);
+      // 回滚 session：encrypt 已推进 generation 且落盘，信封却未上云——
+      // 不回滚会让对端/兄弟端的轮询窗口永远扫不到后续消息
+      try {
+        await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('sendMessage: session rollback failed', rollbackErr);
+      }
       throw err;
     }
 
@@ -3649,6 +3659,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     } as PostMessage);
 
     const plaintextBytes = new TextEncoder().encode(plaintext);
+    const preEncryptState = mlsSession.serialize();
     const result = await mlsSession.encrypt(plaintextBytes);
     await storage.putMlsSession(groupId, mlsSession.serialize());
 
@@ -3676,6 +3687,12 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     } catch (err) {
       // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
       await storage.deleteMessage(groupId, msg.id);
+      // 回滚 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+      try {
+        await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('sendPostMessage: session rollback failed', rollbackErr);
+      }
       throw err;
     }
 
@@ -3804,6 +3821,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       fileKey: bytesToBase64url(fileKey),
     } as FileManifestMessage));
 
+    const preEncryptState = mlsSession.serialize();
     const encResult = await mlsSession.encrypt(manifestBytes);
     await storage.putMlsSession(conversationId, mlsSession.serialize());
     try {
@@ -3818,6 +3836,13 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     } catch (err) {
       // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
       console.error('sendFileMessage: manifest send failed', err);
+      // 回滚 session：重试时重新 encrypt 会复用同一 generation，
+      // 不回滚则每次失败重试都永久多占一格游标（2026-12-08）
+      try {
+        await rollbackSessionToSnapshot(conversationId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('sendFileMessage: session rollback failed', rollbackErr);
+      }
       await storage.updateFileMessageMeta(conversationId, tempId, { uploadStatus: 'failed' });
       setChatListVersion((v) => v + 1);
       return;
@@ -3945,6 +3970,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       fileKey: bytesToBase64url(fileKey),
     } as FileManifestMessage));
 
+    const preEncryptState = mlsSession.serialize();
     const encResult = await mlsSession.encrypt(manifestBytes);
     await storage.putMlsSession(conversationId, mlsSession.serialize());
     try {
@@ -3959,6 +3985,12 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     } catch (err) {
       // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
       console.error('retryUploadFileMessage: manifest send failed', err);
+      // 回滚 session：下次重试复用同一 generation（2026-12-08）
+      try {
+        await rollbackSessionToSnapshot(conversationId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('retryUploadFileMessage: session rollback failed', rollbackErr);
+      }
       await storage.updateFileMessageMeta(conversationId, msgId, { uploadStatus: 'failed' });
       setChatListVersion((v) => v + 1);
       return;
@@ -4035,6 +4067,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     };
 
     const plaintextBytes = new TextEncoder().encode(JSON.stringify(payload));
+    const preEncryptState = mlsSession.serialize();
     const result = await mlsSession.encrypt(plaintextBytes);
     await storage.putMlsSession(conversationId, mlsSession.serialize());
 
@@ -4045,7 +4078,18 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await sendEnvelope(envelope, conversationId);
+    try {
+      await sendEnvelope(envelope, conversationId);
+    } catch (err) {
+      // 回滚 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）。
+      // 本地 reaction 保持已加状态（与既有失败行为一致，不扩大改动面）。
+      try {
+        await rollbackSessionToSnapshot(conversationId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('sendReaction: session rollback failed', rollbackErr);
+      }
+      throw err;
+    }
 
     setChatListVersion((v) => v + 1);
   }, [session, storage, pds, poller]);
@@ -4111,6 +4155,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       }
 
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(inviteRequest));
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(friendDid, mlsSession.serialize());
 
@@ -4121,7 +4166,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(envelope, friendDid);
+      try {
+        await sendEnvelope(envelope, friendDid);
+      } catch (err) {
+        // 回滚 1v1 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(friendDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('sendGroupInvites: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
 
       const friendHandle = await resolveHandleCached(friendDid);
       await storage.putMessage({
@@ -4230,6 +4285,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       if (!mlsSession) throw new Error('respondToGroupInvite: no MLS session for inviter');
 
       let encResult: { queueId: string; ciphertext: Uint8Array };
+      const preEncryptState = mlsSession.serialize();
       try {
         const plaintextBytes = new TextEncoder().encode(JSON.stringify(response));
         encResult = await mlsSession.encrypt(plaintextBytes);
@@ -4244,6 +4300,12 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         };
         await sendEnvelope(envelope, invite.inviterDid);
       } catch (err) {
+        // 回滚 1v1 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(invite.inviterDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('respondToGroupInvite: session rollback failed', rollbackErr);
+        }
         await releaseClaim();
         throw err;
       }
@@ -4265,6 +4327,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       if (!mlsSession) throw new Error('respondToGroupInvite: no MLS session for inviter');
 
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(response));
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(invite.inviterDid, mlsSession.serialize());
 
@@ -4275,7 +4338,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(envelope, invite.inviterDid);
+      try {
+        await sendEnvelope(envelope, invite.inviterDid);
+      } catch (err) {
+        // 回滚 1v1 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(invite.inviterDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('respondToGroupInvite: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
 
       await storage.updatePendingInviteStatus(inviteId, 'rejected');
     }
@@ -4379,6 +4452,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       if (!mlsSession) continue;
 
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(welcomeMsg));
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(invite.inviteeDid, mlsSession.serialize());
 
@@ -4389,7 +4463,18 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(envelope, invite.inviteeDid);
+      try {
+        await sendEnvelope(envelope, invite.inviteeDid);
+      } catch (err) {
+        // 回滚受邀者 1v1 session 后继续冒泡：外层 catch 负责清理新群会话，
+        // 这里保证重试建群时 1v1 复用同一 generation（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(invite.inviteeDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('createGroupFromPendingInvites: welcome session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
 
       await storage.updatePendingInviteStatus(invite.inviteId, 'cancelled');
     }
@@ -4405,6 +4490,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       if (!mlsSession) continue;
 
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(metadataMsg));
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(invite.inviteeDid, mlsSession.serialize());
 
@@ -4415,7 +4501,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(envelope, invite.inviteeDid);
+      try {
+        await sendEnvelope(envelope, invite.inviteeDid);
+      } catch (err) {
+        // 回滚受邀者 1v1 session 后继续冒泡（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(invite.inviteeDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('createGroupFromPendingInvites: metadata session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
     }
 
     // 注：建群阶段的 commit 投递保留成对 1v1 通道——committer 恒为 creator，
@@ -4436,6 +4532,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         if (!mlsSession) continue;
 
         const plaintextBytes = new TextEncoder().encode(JSON.stringify(commitMsg));
+        const preEncryptState = mlsSession.serialize();
         const encResult = await mlsSession.encrypt(plaintextBytes);
         await storage.putMlsSession(memberDid, mlsSession.serialize());
 
@@ -4448,7 +4545,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
           groupSeq: seqMeta.seq,
           ...(seqMeta.parentQueueId ? { parentQueueId: seqMeta.parentQueueId } : {}),
         };
-        await sendEnvelope(envelope, memberDid);
+        try {
+          await sendEnvelope(envelope, memberDid);
+        } catch (err) {
+          // 回滚成员 1v1 session 后继续冒泡（2026-12-08）
+          try {
+            await rollbackSessionToSnapshot(memberDid, preEncryptState, poller, storage);
+          } catch (rollbackErr) {
+            console.error('createGroupFromPendingInvites: commit session rollback failed', rollbackErr);
+          }
+          throw err;
+        }
         await storage.appendGroupCommitQueueId(groupId, seqMeta.seq, encResult.queueId);
       }
     }
@@ -4515,6 +4622,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     });
 
     const plaintextBytes = new TextEncoder().encode(JSON.stringify(inviteRequest));
+    const preEncryptState = friendMlsSession.serialize();
     const encResult = await friendMlsSession.encrypt(plaintextBytes);
     await storage.putMlsSession(friendDid, friendMlsSession.serialize());
 
@@ -4525,7 +4633,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await sendEnvelope(envelope, friendDid);
+    try {
+      await sendEnvelope(envelope, friendDid);
+    } catch (err) {
+      // 回滚 1v1 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+      try {
+        await rollbackSessionToSnapshot(friendDid, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('addMemberToGroup: session rollback failed', rollbackErr);
+      }
+      throw err;
+    }
 
     const friendHandle = await resolveHandleCached(friendDid);
     await storage.putMessage({
@@ -4571,6 +4689,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     const groupSession = poller.getSession(groupId);
     if (groupSession) {
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(dissolveMsg));
+      const preEncryptState = groupSession.serialize();
       const encResult = await groupSession.encrypt(plaintextBytes);
       await storage.putMlsSession(groupId, groupSession.serialize());
 
@@ -4581,7 +4700,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(envelope, groupId);
+      try {
+        await sendEnvelope(envelope, groupId);
+      } catch (err) {
+        // 回滚群 session：解散通知未上云时防止 generation 空洞（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('dissolveGroup: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
     }
 
     const dissolvedInfo: GroupInfo = { ...groupInfo, dissolved: true };
@@ -4707,6 +4836,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         members: updatedMembers,
       });
       const metaBytes = new TextEncoder().encode(JSON.stringify(metaMsg));
+      const metaPreEncryptState = mlsSession.serialize();
       const metaEnc = await mlsSession.encrypt(metaBytes);
       await storage.putMlsSession(groupId, mlsSession.serialize());
       const metaEnvelope: DmeEnvelope = {
@@ -4716,7 +4846,19 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(metaEnvelope, groupId);
+      try {
+        await sendEnvelope(metaEnvelope, groupId);
+      } catch (err) {
+        // best-effort：广播失败不影响踢人结果，但 gen 已推进必须回滚，
+        // 否则空洞会让后续群消息全员窗口外静默（2026-12-08）；回滚后
+        // rethrow 由外层 catch 吞掉
+        try {
+          await rollbackSessionToSnapshot(groupId, metaPreEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('removeMemberFromGroup: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
     } catch (err) {
       console.warn('removeMemberFromGroup: metadata broadcast failed (best-effort)', err);
     }
@@ -4855,6 +4997,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         members: updatedInfo.members,
       });
       const metaBytes = new TextEncoder().encode(JSON.stringify(metaMsg));
+      const metaPreEncryptState = mlsSession.serialize();
       const metaEnc = await mlsSession.encrypt(metaBytes);
       await storage.putMlsSession(groupId, mlsSession.serialize());
       const metaEnvelope: DmeEnvelope = {
@@ -4864,7 +5007,18 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
         createdAt: new Date().toISOString(),
         messageType: 'application',
       };
-      await sendEnvelope(metaEnvelope, groupId);
+      try {
+        await sendEnvelope(metaEnvelope, groupId);
+      } catch (err) {
+        // best-effort：广播失败不影响拉人结果，但 gen 已推进必须回滚（2026-12-08）；
+        // rethrow 由外层 catch 吞掉
+        try {
+          await rollbackSessionToSnapshot(groupId, metaPreEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('addAcceptedMembersToGroup: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
     } catch (err) {
       console.warn('addAcceptedMembersToGroup: metadata broadcast failed (best-effort)', err);
     }
@@ -4974,6 +5128,7 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
 
     const ruling: GroupForkRuling = { type: 'group_fork_ruling', groupId };
     const plaintextBytes = new TextEncoder().encode(JSON.stringify(ruling));
+    const preEncryptState = mlsSession.serialize();
     const encResult = await mlsSession.encrypt(plaintextBytes);
     await storage.putMlsSession(groupId, mlsSession.serialize());
 
@@ -4984,7 +5139,17 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
       createdAt: new Date().toISOString(),
       messageType: 'application',
     };
-    await sendEnvelope(envelope, groupId);
+    try {
+      await sendEnvelope(envelope, groupId);
+    } catch (err) {
+      // 回滚群 session：仲裁未上云时防止 generation 空洞（2026-12-08）
+      try {
+        await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+      } catch (rollbackErr) {
+        console.error('issueForkRuling: session rollback failed', rollbackErr);
+      }
+      throw err;
+    }
 
     // 本机即权威：清除 forked 标记（不清 sibling-rotated / desynced——那
     // 些标记语义不同，各有各的恢复路径），并联动备份（备份让非权威的

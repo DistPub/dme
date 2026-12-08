@@ -41,7 +41,7 @@ import type { PendingWelcome, KeyPackagePoolEntry, StoredMessage, Reaction } fro
 import { generateIdentityKeys } from '../crypto/identity';
 import type { IdentityKeys } from '../crypto/identity';
 import { MlsSession } from '../crypto/mls-session';
-import { deliverCommitViaGroupSpace } from './commit-delivery';
+import { deliverCommitViaGroupSpace, rollbackSessionToSnapshot } from './commit-delivery';
 import { clearBackupPassword, getBackupPassword, saveBackupPassword } from '../crypto/password-cache';
 import { maybeRotateGroups, type RotationDeps } from '../crypto/rotation';
 import { WakeSender } from '../push/wake-sender';
@@ -3265,6 +3265,8 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       if (!mlsSession) throw new Error(`sendMessage: 无 ${groupId} 的 MLS 会话`);
 
       const plaintextBytes = new TextEncoder().encode(text);
+      // encrypt 前快照：投递失败回滚 generation（与 dme-client 同步 2026-12-08）
+      const preEncryptState = mlsSession.serialize();
       const result = await mlsSession.encrypt(plaintextBytes);
 
       await storage.putMlsSession(groupId, mlsSession.serialize());
@@ -3293,6 +3295,12 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       } catch (err) {
         // 上传失败：回滚本地记录，避免留下从未上云的"幽灵消息"（本地可见、对方收不到）
         await storage.deleteMessage(groupId, msg.id);
+        // 回滚 session：防止 generation 空洞导致对端窗口外静默
+        try {
+          await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('sendMessage: session rollback failed', rollbackErr);
+        }
         throw err;
       }
 
@@ -3407,6 +3415,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       const manifestJson = JSON.stringify(buildFileManifest(finalMeta));
 
       const manifestBytes = new TextEncoder().encode(manifestJson);
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(manifestBytes);
       await storage.putMlsSession(conversationId, mlsSession.serialize());
       try {
@@ -3422,6 +3431,12 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       } catch (err) {
         // 清单上云失败：文件已传上云，不删记录，回退为 failed 走现有重试 UI
         console.error('finalizeFileMessage: 清单上云失败', err);
+        // 回滚 session：重试时重新 encrypt 会复用同一 generation（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(conversationId, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('finalizeFileMessage: session rollback failed', rollbackErr);
+        }
         await storage.updateFileMessageMeta(conversationId, tempMsgId, { uploadStatus: 'failed' });
         setChatListVersion((v) => v + 1);
         return;
@@ -3751,16 +3766,28 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       };
 
       const plaintextBytes = new TextEncoder().encode(JSON.stringify(payload));
+      const preEncryptState = mlsSession.serialize();
       const result = await mlsSession.encrypt(plaintextBytes);
       await storage.putMlsSession(conversationId, mlsSession.serialize());
 
-      await sendEnvelope({
-        $type: 'dme.queue.envelope',
-        queueId: result.queueId,
-        payload: bytesToBase64url(result.ciphertext),
-        createdAt: new Date().toISOString(),
-        messageType: 'application',
-      }, conversationId);
+      try {
+        await sendEnvelope({
+          $type: 'dme.queue.envelope',
+          queueId: result.queueId,
+          payload: bytesToBase64url(result.ciphertext),
+          createdAt: new Date().toISOString(),
+          messageType: 'application',
+        }, conversationId);
+      } catch (err) {
+        // 回滚 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）。
+        // 本地 reaction 保持已加状态（与既有失败行为一致）。
+        try {
+          await rollbackSessionToSnapshot(conversationId, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('sendReaction: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
 
       setChatListVersion((v) => v + 1);
     },
@@ -3850,26 +3877,38 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       const mlsSession = poller.getSession(peerDid);
       if (!mlsSession) return null;
 
+      // encrypt 前快照：投递失败回滚 generation（与 dme-client 同步 2026-12-08）
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(
         new TextEncoder().encode(JSON.stringify(payload)),
       );
       await storage.putMlsSession(peerDid, mlsSession.serialize());
 
-      await sendEnvelope({
-        $type: 'dme.queue.envelope',
-        queueId: encResult.queueId,
-        payload: bytesToBase64url(encResult.ciphertext),
-        createdAt: new Date().toISOString(),
-        messageType: 'application',
-        ...(lineageMeta
-          ? {
-              groupSeq: lineageMeta.groupSeq,
-              ...(lineageMeta.parentQueueId
-                ? { parentQueueId: lineageMeta.parentQueueId }
-                : {}),
-            }
-          : {}),
-      }, peerDid);
+      try {
+        await sendEnvelope({
+          $type: 'dme.queue.envelope',
+          queueId: encResult.queueId,
+          payload: bytesToBase64url(encResult.ciphertext),
+          createdAt: new Date().toISOString(),
+          messageType: 'application',
+          ...(lineageMeta
+            ? {
+                groupSeq: lineageMeta.groupSeq,
+                ...(lineageMeta.parentQueueId
+                  ? { parentQueueId: lineageMeta.parentQueueId }
+                  : {}),
+              }
+            : {}),
+        }, peerDid);
+      } catch (err) {
+        // 回滚 session：防止 generation 空洞导致对端窗口外静默
+        try {
+          await rollbackSessionToSnapshot(peerDid, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('sendEncryptedTo: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
       return encResult.queueId;
     },
     [storage, pds, poller],
@@ -3906,16 +3945,27 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         }
 
         const plaintextBytes = new TextEncoder().encode(JSON.stringify(inviteRequest));
+        const preEncryptState = mlsSession.serialize();
         const encResult = await mlsSession.encrypt(plaintextBytes);
         await storage.putMlsSession(friendDid, mlsSession.serialize());
 
-        await sendEnvelope({
-          $type: 'dme.queue.envelope',
-          queueId: encResult.queueId,
-          payload: bytesToBase64url(encResult.ciphertext),
-          createdAt: new Date().toISOString(),
-          messageType: 'application',
-        }, friendDid);
+        try {
+          await sendEnvelope({
+            $type: 'dme.queue.envelope',
+            queueId: encResult.queueId,
+            payload: bytesToBase64url(encResult.ciphertext),
+            createdAt: new Date().toISOString(),
+            messageType: 'application',
+          }, friendDid);
+        } catch (err) {
+          // 回滚 1v1 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+          try {
+            await rollbackSessionToSnapshot(friendDid, preEncryptState, poller, storage);
+          } catch (rollbackErr) {
+            console.error('sendGroupInvites: session rollback failed', rollbackErr);
+          }
+          throw err;
+        }
 
         const friendHandle = await resolveHandleCached(friendDid);
         await storage.putMessage({
@@ -4024,6 +4074,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         if (!mlsSession) throw new Error('respondToGroupInvite: 缺少与邀请人的 MLS 会话');
 
         let encResult: { queueId: string; ciphertext: Uint8Array };
+        const preEncryptState = mlsSession.serialize();
         try {
           encResult = await mlsSession.encrypt(
             new TextEncoder().encode(JSON.stringify(response)),
@@ -4038,6 +4089,12 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
             messageType: 'application',
           }, invite.inviterDid);
         } catch (err) {
+          // 回滚 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+          try {
+            await rollbackSessionToSnapshot(invite.inviterDid, preEncryptState, poller, storage);
+          } catch (rollbackErr) {
+            console.error('respondToGroupInvite: session rollback failed', rollbackErr);
+          }
           await releaseClaim();
           throw err;
         }
@@ -4057,18 +4114,29 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         const mlsSession = poller.getSession(invite.inviterDid);
         if (!mlsSession) throw new Error('respondToGroupInvite: 缺少与邀请人的 MLS 会话');
 
+        const preEncryptState = mlsSession.serialize();
         const encResult = await mlsSession.encrypt(
           new TextEncoder().encode(JSON.stringify(response)),
         );
         await storage.putMlsSession(invite.inviterDid, mlsSession.serialize());
 
-        await sendEnvelope({
-          $type: 'dme.queue.envelope',
-          queueId: encResult.queueId,
-          payload: bytesToBase64url(encResult.ciphertext),
-          createdAt: new Date().toISOString(),
-          messageType: 'application',
-        }, invite.inviterDid);
+        try {
+          await sendEnvelope({
+            $type: 'dme.queue.envelope',
+            queueId: encResult.queueId,
+            payload: bytesToBase64url(encResult.ciphertext),
+            createdAt: new Date().toISOString(),
+            messageType: 'application',
+          }, invite.inviterDid);
+        } catch (err) {
+          // 回滚 session：防止 generation 空洞导致对端窗口外静默（2026-12-08）
+          try {
+            await rollbackSessionToSnapshot(invite.inviterDid, preEncryptState, poller, storage);
+          } catch (rollbackErr) {
+            console.error('respondToGroupInvite: session rollback failed', rollbackErr);
+          }
+          throw err;
+        }
 
         await storage.updatePendingInviteStatus(inviteId, 'rejected');
         setReceivedGroupInvites((prev) =>
@@ -4459,17 +4527,28 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       // 当前 epoch 全员可达，不再依赖成对 1v1 会话）
       const groupSession = poller.getSession(groupId);
       if (groupSession) {
+        const preEncryptState = groupSession.serialize();
         const encResult = await groupSession.encrypt(
           new TextEncoder().encode(JSON.stringify(dissolveMsg)),
         );
         await storage.putMlsSession(groupId, groupSession.serialize());
-        await sendEnvelope({
-          $type: 'dme.queue.envelope',
-          queueId: encResult.queueId,
-          payload: bytesToBase64url(encResult.ciphertext),
-          createdAt: new Date().toISOString(),
-          messageType: 'application',
-        }, groupId);
+        try {
+          await sendEnvelope({
+            $type: 'dme.queue.envelope',
+            queueId: encResult.queueId,
+            payload: bytesToBase64url(encResult.ciphertext),
+            createdAt: new Date().toISOString(),
+            messageType: 'application',
+          }, groupId);
+        } catch (err) {
+          // 回滚群 session：解散通知未上云时防止 generation 空洞（2026-12-08）
+          try {
+            await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+          } catch (rollbackErr) {
+            console.error('dissolveGroup: session rollback failed', rollbackErr);
+          }
+          throw err;
+        }
       }
 
       const dissolvedInfo: GroupInfo = { ...groupInfo, dissolved: true };
@@ -4669,18 +4748,29 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       }
 
       const ruling: GroupForkRuling = { type: 'group_fork_ruling', groupId };
+      const preEncryptState = mlsSession.serialize();
       const encResult = await mlsSession.encrypt(
         new TextEncoder().encode(JSON.stringify(ruling)),
       );
       await storage.putMlsSession(groupId, mlsSession.serialize());
 
-      await sendEnvelope({
-        $type: 'dme.queue.envelope',
-        queueId: encResult.queueId,
-        payload: bytesToBase64url(encResult.ciphertext),
-        createdAt: new Date().toISOString(),
-        messageType: 'application',
-      }, groupId);
+      try {
+        await sendEnvelope({
+          $type: 'dme.queue.envelope',
+          queueId: encResult.queueId,
+          payload: bytesToBase64url(encResult.ciphertext),
+          createdAt: new Date().toISOString(),
+          messageType: 'application',
+        }, groupId);
+      } catch (err) {
+        // 回滚群 session：仲裁未上云时防止 generation 空洞（2026-12-08）
+        try {
+          await rollbackSessionToSnapshot(groupId, preEncryptState, poller, storage);
+        } catch (rollbackErr) {
+          console.error('issueForkRuling: session rollback failed', rollbackErr);
+        }
+        throw err;
+      }
 
       // 本机即权威：清除 forked 标记（不清 sibling-rotated / desynced），
       // 并联动备份（先落盘标记再备份）

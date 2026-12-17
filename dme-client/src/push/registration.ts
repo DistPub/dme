@@ -238,10 +238,32 @@ export class PushRegistrationManager {
   private computeTokenSet(poller: DmePoller | null): Promise<string[]> {
     return (async () => {
       if (!poller) return [];
+      // r9：屏蔽的 1v1 对端不注册 wake token。唤醒凭证 ⟺ 取信能力对齐，
+      // 而屏蔽语义 = 不收对方消息——1v1（groupId = 对端 did）且对端在
+      // blockList 里时跳过派生，PUT 全量替换后服务端 ReplaceTokens 差集
+      // 删旧索引，被屏蔽者发的消息不再触发本机通知（轮询兜底仍在，拉回
+      // 后由 handleIncomingMessage 丢弃）。群聊不受影响（屏蔽成员不改变
+      // 群会话的收信能力）。token 集合随 blockList 变化而收缩/还原，sync
+      // 的集合比对天然覆盖 blockMember / unblockMember / 备份恢复三条路。
+      let blockedSet: Set<string> | null = null;
+      try {
+        blockedSet = new Set(await this.storage.getBlockList());
+      } catch {
+        blockedSet = null; // 读不到屏蔽列表时保守全量注册（行为同旧版）
+      }
+      const did = this.getDid();
       const tokens: string[] = [];
       for (const [groupId, session] of poller.getSessionsSnapshot()) {
+        if (
+          blockedSet !== null &&
+          groupId.startsWith('did:') &&
+          groupId !== did &&
+          blockedSet.has(groupId)
+        ) {
+          continue;
+        }
         try {
-          tokens.push(await deriveWakeToken(session.getExporterSecret(), groupId, this.getDid()));
+          tokens.push(await deriveWakeToken(session.getExporterSecret(), groupId, did));
         } catch (err) {
           console.warn('[dme:push] deriveWakeToken failed for', groupId, err);
         }

@@ -543,8 +543,13 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       const groupPrefix = t(language, 'push.groupPrefix');
       const groupInfos = storage ? await storage.listGroupInfos() : [];
       const infoMap = new Map(groupInfos.map((g) => [g.groupId, `${groupPrefix} ${g.groupName}`] as const));
+      // r9：与注册集对齐——屏蔽的 1v1 对端 token 已从注册摘除，映射同步剔除
+      //（纯卫生：无注册的 token 永远不会被 wake 命中，残留条目本无害）。
+      // block/unblock 会 bump chatListVersion 触发本回调，解除屏蔽自动恢复。
+      const blockedSet = new Set(storage ? await storage.getBlockList() : []);
       const map: Record<string, string> = {};
       for (const [groupId, session] of pollerNow.getSessionsSnapshot()) {
+        if (groupId.startsWith('did:') && groupId !== did && blockedSet.has(groupId)) continue;
         try {
           const token = await deriveWakeToken(session.getExporterSecret(), groupId, did);
           const title = infoMap.get(groupId) ?? await readCachedPeerTitle(groupId);
@@ -5177,6 +5182,10 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     const next = await storage.getBlockList();
     setBlockList(next);
     setChatListVersion((v) => v + 1);
+    // r9：屏蔽 1v1 对端 → 其 wake token 从注册集摘除（computeTokenSet 读
+    // blockList 过滤），sync 有 2s debounce + 集合比对，幂等无害。轮询兜底
+    // 不变，拉回的消息仍由 handleIncomingMessage 丢弃。
+    pushManagerRef.current?.sync();
   }, [storage]);
 
   const unblockMember = useCallback(async (did: string): Promise<void> => {
@@ -5185,6 +5194,8 @@ const shouldPlayFile = soundEnabled && (activeConversationRef.current === null |
     const next = await storage.getBlockList();
     setBlockList(next);
     setChatListVersion((v) => v + 1);
+    // r9：解除屏蔽 → token 回归注册集（同上，集合比对驱动全量 PUT）。
+    pushManagerRef.current?.sync();
   }, [storage]);
 
   // -------------------------------------------------------------------------

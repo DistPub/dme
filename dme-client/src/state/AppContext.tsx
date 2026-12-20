@@ -1292,6 +1292,9 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       // 谱系账本随备份走（group-fork-plan.md 3.1）：恢复端 lastSeq 归零会让
       // 其下次 commit 从 1 重新编号，对端账本 seq 1 已有他值 → 全员假分叉
       groupCommitLedger: await storage.exportGroupCommitLedger(),
+      // welcomeDate 随备份走（2026-12-20 缺口修复）：救援 queueId/message key
+      // 派生的关键输入，丢了恢复端与对端派生分叉 → 救援通道双向失明
+      welcomeDates: await storage.getAllWelcomeDates(),
     };
 
     const encryptedData = encryptBackup(data, password);
@@ -1596,6 +1599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
       await storage.deleteMlsSession(gid);
       await storage.deleteMessages(gid);
       await storage.deleteRaw(`rotationAt:${gid}`);
+      await storage.deleteRaw(`welcomeDate:${gid}`);
       console.info('restoreIdentityFromBackup: removed local group not in backup', gid);
     }
     for (const info of await storage.listGroupInfos()) {
@@ -1615,6 +1619,21 @@ export function AppProvider({ children }: { children: React.ReactNode }): React.
         poller.addSession(groupId, mlsSession);
       } catch (err) {
         console.error('restoreIdentityFromBackup: failed to load MLS session', groupId, err);
+      }
+    }
+
+    // 恢复 welcomeDate（救援通道派生关键输入；2026-12-20 缺口修复）。
+    // 新格式备份（字段存在）→ 全量收敛：有则写、无则删（云端是权威快照，
+    // 备份时刻不存在 = 本机残留应清除）；旧备份无此字段 → 不动本地值，
+    // 维持「昨天」兜底不变（保守：无法区分「备份时刻不存在」与「旧客户端没打包」）。
+    if (data.welcomeDates !== undefined) {
+      for (const groupId of backupGroupIds) {
+        const welcomeDate = data.welcomeDates[groupId];
+        if (welcomeDate) {
+          await storage.setWelcomeDate(groupId, welcomeDate);
+        } else {
+          await storage.deleteRaw(`welcomeDate:${groupId}`);
+        }
       }
     }
 

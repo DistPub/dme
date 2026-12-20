@@ -183,6 +183,22 @@ export class DmeStorage {
     await AsyncStorage.setItem(this.prefix + `welcomeDate:${groupId}`, date);
   }
 
+  /**
+   * 全量枚举本账号所有会话的 welcomeDate（备份打包用，与 dme-client 同步）。
+   * 返回 groupId -> YYYY-MM-DD。只读，不改任何键。
+   */
+  async getAllWelcomeDates(): Promise<Record<string, string>> {
+    const keys = await AsyncStorage.getAllKeys();
+    const datePrefix = this.prefix + 'welcomeDate:';
+    const result: Record<string, string> = {};
+    for (const key of keys) {
+      if (!key.startsWith(datePrefix)) continue;
+      const value = await AsyncStorage.getItem(key);
+      if (value) result[key.slice(datePrefix.length)] = value;
+    }
+    return result;
+  }
+
   /** 发起救援后等待 Welcome 的回调记录。 */
   async getRescueCallback(
     groupId: string,

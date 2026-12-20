@@ -38,7 +38,7 @@ MLS (RFC 9420) 加密模块。13 个文件。使用 ts-mls + @noble 库（纯 JS
 | `mls-session.ts` | 255 | MlsSession 类：createAsFounder / joinViaWelcome / addMember / removeMember / updateOwnLeaf / encrypt / decrypt / serialize / deserialize |
 | `keypackage.ts` | 196 | KeyPackage 生成、X25519+AES-256-GCM 加密/解密、MLS wire 编解码、QR 序列化 |
 | `identity.ts` | 131 | IdentityKeys（Ed25519 + X25519 双密钥对）+ 导出/导入 |
-| `backup.ts` | ~120 | FullBackupData 加密/解密：PBKDF2-SHA256(100k iter)+AES-256-GCM，备份范围含身份密钥+MLS会话+KeyPackage池+群聊元数据 |
+| `backup.ts` | ~120 | FullBackupData 加密/解密：PBKDF2-SHA256(100k iter)+AES-256-GCM，备份范围含身份密钥+MLS会话+KeyPackage池+群聊元数据+welcomeDates(救援派生输入) |
 | `did-key.ts` | 150 | Ed25519 / X25519 did:key 编解码 |
 | `file-crypto.ts` | 59 | 文件逐块加密：generateFileId(16B) / generateFileKey(32B) / encryptChunk / decryptChunk / deriveFileQueueId / computeSha256 |
 | `utils.ts` | 45 | bytesToHex / hexToBytes / bytesToBase64url / base64urlToBytes / concatBytes / bytesToBase64 |

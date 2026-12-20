@@ -68,6 +68,15 @@ export interface FullBackupData {
     lastSeq: Record<string, number>;
     entries: Record<string, GroupCommitLedgerEntry>;
   };
+  /**
+   * 1v1 会话的 welcomeDate（groupId -> YYYY-MM-DD）。**必须随备份走**
+   * （2026-12-20 实测缺口）：它是救援 queueId/message key 派生的关键输入，
+   * 备份不含它时恢复端走「昨天」兜底——若对端持有持久化值，两端派生输入
+   * 分叉 → 救援通道双向失明（信封落盘但对方永远盲查不到，零日志零报错）。
+   * 新格式备份 → 恢复时全量收敛（有则写、无则删）；旧备份无此字段 →
+   * 不动本地值（无法区分「备份时刻不存在」与「旧客户端没打包」）。
+   */
+  welcomeDates?: Record<string, string>;
 }
 
 /** JSON 序列化时的中间结构（Uint8Array 转 base64url）。 */
@@ -86,6 +95,7 @@ interface SerializedBackup {
     lastSeq: Record<string, number>;
     entries: Record<string, GroupCommitLedgerEntry>;
   };
+  welcomeDates?: Record<string, string>;
 }
 
 /**
@@ -111,6 +121,7 @@ function serializeFullBackupData(data: FullBackupData): string {
     rotationAt: data.rotationAt,
     commitSeq: data.commitSeq,
     groupCommitLedger: data.groupCommitLedger,
+    welcomeDates: data.welcomeDates,
   };
   return JSON.stringify(serialized);
 }
@@ -139,6 +150,7 @@ function deserializeFullBackupData(json: string): FullBackupData {
     rotationAt: obj.rotationAt,
     commitSeq: obj.commitSeq,
     groupCommitLedger: obj.groupCommitLedger,
+    welcomeDates: obj.welcomeDates,
   };
 }
 
